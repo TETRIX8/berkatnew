@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f5f3ee" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0a0e16" media="(prefers-color-scheme: dark)">
+<!--META-->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2310b48a'/%3E%3Cstop offset='1' stop-color='%23086e5b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M27 52 29 22h6l2 30z M25 22l7-10 7 10z' fill='%23fff'/%3E%3Crect x='30.5' y='30' width='3' height='4' rx='1' fill='%23086e5b'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="/assets/style.css?v=__V__">
+<link rel="modulepreload" href="/assets/app.js?v=__V__">
+<link rel="preload" href="/api/meta" as="fetch" crossorigin>
+<script>
+  (function () {
+    var t = localStorage.getItem('theme');
+    if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    document.documentElement.dataset.theme = t;
+  })();
+</script>
+</head>
+<body>
+<a class="skip" href="#app">К содержимому</a>
+<header class="hdr" id="hdr">
+  <div class="hdr-in wrap">
+    <a href="/" class="logo" aria-label="На главную">
+      <span class="logo-mark" aria-hidden="true">
+        <svg viewBox="0 0 40 40"><path d="M17 33.5 18.4 14h3.2l1.4 19.5z" fill="currentColor"/><path d="M15.6 14 20 6.5l4.4 7.5z" fill="currentColor"/><rect x="19" y="19" width="2" height="3" rx=".6" fill="var(--accent-d)"/><rect x="19" y="25" width="2" height="3" rx=".6" fill="var(--accent-d)"/></svg>
+      </span>
+      <span class="logo-txt">Berkat<b>New</b></span>
+    </a>
+    <form class="hsearch" id="hsearch" role="search" autocomplete="off">
+      <svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input type="search" name="q" placeholder="Поиск среди объявлений" aria-label="Поиск" enterkeyhint="search">
+      <kbd>/</kbd>
+      <div class="suggest" hidden></div>
+    </form>
+    <nav class="hdr-act">
+      <a href="/cats" class="ibtn hide-m" aria-label="Каталог" title="Каталог"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg></a>
+      <a href="/fav" class="ibtn" aria-label="Избранное" title="Избранное"><svg viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-9.2-9.4C1.6 7.6 3.8 4 7.4 4c2 0 3.6 1.1 4.6 2.6C13 5.1 14.6 4 16.6 4c3.6 0 5.8 3.6 4.6 7.1-1.7 4.8-9.2 9.4-9.2 9.4z"/></svg><span class="badge" data-favcount hidden></span></a>
+      <button class="ibtn" id="theme" aria-label="Сменить тему" title="Сменить тему"><svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2.2M12 19.8V22M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2 12h2.2M19.8 12H22M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg><svg class="moon" viewBox="0 0 24 24"><path d="M20.5 14.6A8.6 8.6 0 0 1 9.4 3.5a8.6 8.6 0 1 0 11.1 11.1z"/></svg></button>
+    </nav>
+  </div>
+</header>
+
+<main id="app" tabindex="-1"></main>
+
+<footer class="ftr">
+  <div class="wrap ftr-in">
+    <div class="ftr-brand">
+      <a href="/" class="logo"><span class="logo-mark"><svg viewBox="0 0 40 40"><path d="M17 33.5 18.4 14h3.2l1.4 19.5z" fill="currentColor"/><path d="M15.6 14 20 6.5l4.4 7.5z" fill="currentColor"/></svg></span><span class="logo-txt">Berkat<b>New</b></span></a>
+      <p>Доска объявлений Ингушетии в новом формате: быстрый поиск, удобные фильтры и свежие объявления каждые 10&nbsp;минут.</p>
+      <p class="muted small" id="ftr-upd"></p>
+    </div>
+    <div class="ftr-cols" id="ftr-cats"></div>
+  </div>
+  <div class="wrap ftr-bottom muted small">
+    <span>© <span id="year"></span> Berkat New</span>
+    <span>Объявления собираются автоматически с <a href="https://berkat.ru" target="_blank" rel="noopener">berkat.ru</a> — ответственность за содержание несут авторы.</span>
+  </div>
+</footer>
+
+<nav class="bnav" aria-label="Навигация">
+  <a href="/" data-nav="home"><svg viewBox="0 0 24 24"><path d="M3.5 10.5 12 3.5l8.5 7V20a1 1 0 0 1-1 1H15v-6H9v6H4.5a1 1 0 0 1-1-1z"/></svg><span>Главная</span></a>
+  <a href="/cats" data-nav="cats"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg><span>Каталог</span></a>
+  <a href="/search" data-nav="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Поиск</span></a>
+  <a href="/fav" data-nav="fav"><svg viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-9.2-9.4C1.6 7.6 3.8 4 7.4 4c2 0 3.6 1.1 4.6 2.6C13 5.1 14.6 4 16.6 4c3.6 0 5.8 3.6 4.6 7.1-1.7 4.8-9.2 9.4-9.2 9.4z"/></svg><span>Избранное</span><i class="badge" data-favcount hidden></i></a>
+</nav>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<div class="lb" id="lb" hidden></div>
+
+<script type="module" src="/assets/app.js?v=__V__"></script>
+</body>
+</html>

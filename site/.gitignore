@@ -1,0 +1,4 @@
+data/
+caddy_data/
+caddy_config/
+__pycache__/

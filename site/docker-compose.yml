@@ -1,0 +1,59 @@
+x-common: &common
+  build: .
+  image: berkatnew:latest
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+x-env: &env
+  DATA_DIR: /data
+  WEB_DIR: /web
+  SITE_NAME: Berkat New
+  QUICK_EVERY: "600"      # каждые 10 минут — первые страницы всех категорий
+  QUICK_PAGES: "3"
+  FULL_EVERY: "21600"     # раз в 6 часов — полный проход (и удаление снятых объявлений)
+  IMG_CACHE_MB: "2500"
+
+services:
+  # web + API + image proxy
+  app:
+    <<: *common
+    environment:
+      <<: *env
+      ROLE: web
+    volumes:
+      - ./data:/data
+      - ./web:/web:ro
+    mem_limit: 384m
+    cpus: 1.5
+
+  # parser in its own process so crawling never slows the site down
+  crawler:
+    <<: *common
+    command: ["nice", "-n", "10", "python", "server.py"]
+    environment:
+      <<: *env
+      ROLE: crawler
+    volumes:
+      - ./data:/data
+    mem_limit: 512m
+    cpus: 0.9
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [app]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./web:/web:ro
+      - ./caddy_data:/data
+      - ./caddy_config:/config
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

@@ -1,2 +1,2 @@
-aiohttp
-beautifulsoup4
+aiohttp>=3.9
+selectolax>=0.3.21
