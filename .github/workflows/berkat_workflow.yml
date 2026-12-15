@@ -1,10 +1,20 @@
-name: Berkat Parse (2x daily)
+name: Berkat Parse
 
+# Сайт berkatnew.ru уже хранит все объявления, поэтому здесь собирается только разница:
+#   - дважды в день (06:17 и 18:17 МСК) — только новые объявления  -> parsed_data/new.json
+#   - раз в неделю (вс 03:47 МСК) — полный проход, только ID живых -> parsed_data/ids.json
+#     (по нему сайт удаляет снятые объявления)
 on:
   schedule:
-    # 06:17 и 18:17 МСК (UTC+3)
     - cron: "17 3,15 * * *"
+    - cron: "47 0 * * 0"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "new — только новые, ids — полная проверка удалённых"
+        type: choice
+        options: [new, ids]
+        default: new
 
 permissions:
   contents: write
@@ -17,7 +27,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -32,15 +42,20 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Run parser
-        # parser v3: category list pages (150 ads per request), ~900 requests, ~10 min for all 20 categories
-        run: python berkat_parser_v2.py --concurrency 4
+        run: |
+          MODE="${{ github.event.inputs.mode }}"
+          if [ -z "$MODE" ]; then
+            if [ "${{ github.event.schedule }}" = "47 0 * * 0" ]; then MODE=ids; else MODE=new; fi
+          fi
+          echo "mode: $MODE"
+          python berkat_parser_v2.py --mode "$MODE" --concurrency 4
 
-      - name: Commit and push split data
+      - name: Commit and push data
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add parsed_data/
           git diff --cached --quiet && exit 0
-          git commit -m "Auto-update parsed category data"
+          git commit -m "Update parsed data"
           for i in 1 2 3; do git pull --rebase -X theirs origin main && git push && exit 0; sleep 10; done
           exit 1

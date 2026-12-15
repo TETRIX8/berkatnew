@@ -307,6 +307,8 @@ async def crawl_github() -> bool:
             return None
 
         idx = await get("index.json")
+        if idx and (idx.get("version") or 0) >= 4:
+            return await _github_v4(idx, get)
         if not idx or (idx.get("version") or 0) < 3:
             print("[github] index.json missing or old format (needs parser v3)")
             return False
@@ -345,6 +347,49 @@ async def crawl_github() -> bool:
         finally:
             crawl_state["running"] = None
             crawl_state["progress"] = ""
+
+
+async def _github_v4(idx: dict, get) -> bool:
+    """Incremental export: new.json = only new/changed ads, ids.json = ids of every live ad (weekly)."""
+    did = False
+    new = idx.get("new") or {}
+    if new.get("updated_at") and new["updated_at"] != kv_get("gh_new_at"):
+        data = await get(idx.get("files", {}).get("new", "new.json"))
+        if data is not None:
+            ads = [a for a in map(gh_record_to_ad, data.get("ads", [])) if a]
+            n = await asyncio.get_running_loop().run_in_executor(pool, save_ads, ads) if ads else 0
+            kv_set("gh_new_at", new["updated_at"])
+            print(f"[github] new.json: {n} новых/обновлённых ({new['updated_at']})")
+            did = True
+    ids = idx.get("ids") or {}
+    if ids.get("updated_at") and ids["updated_at"] != kv_get("gh_ids_at"):
+        data = await get(idx.get("files", {}).get("ids", "ids.json"))
+        if data is not None:
+            def prune():
+                gone_total = 0
+                for cat, c in (data.get("categories") or {}).items():
+                    live = c.get("ids") or []
+                    if not live or (c.get("pages_ok") or 0) < (c.get("pages") or 1) * 0.97:
+                        print(f"[github] ids {cat}: неполный проход, удаление пропущено")
+                        continue
+                    with db:
+                        db.execute("CREATE TEMP TABLE IF NOT EXISTS live_ids(id INTEGER PRIMARY KEY)")
+                        db.execute("DELETE FROM live_ids")
+                        db.executemany("INSERT OR IGNORE INTO live_ids VALUES(?)", ((i,) for i in live))
+                        # keep ads that appeared after the full pass started (they may be missing from it)
+                        gone = db.execute("DELETE FROM ads WHERE cat=? AND id NOT IN (SELECT id FROM live_ids) "
+                                          "AND first_seen < ?", (cat, int(time.time()) - 86400)).rowcount
+                    gone_total += gone
+                return gone_total
+            gone = await asyncio.get_running_loop().run_in_executor(pool, prune)
+            kv_set("gh_ids_at", ids["updated_at"])
+            kv_set("last_full_at", int(time.time()))
+            print(f"[github] ids.json: удалено снятых {gone}")
+            did = True
+    if did:
+        kv_set("last_crawl_at", int(time.time()))
+        refresh_meta()
+    return did
 
 
 async def scheduler(app=None):

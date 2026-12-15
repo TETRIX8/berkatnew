@@ -439,13 +439,113 @@ async def export(out_dir: Path, max_pages: int | None, concurrency: int) -> None
     print(f"Готово: {total_records} объявлений за {time.time() - started:.0f} c")
 
 
+# ------------------------------------------------- incremental export (v4)
+# The site already has every ad, so the scheduled runs only fetch what is new:
+#   --mode new : walk each category from page 1 until we reach ads already seen last time -> new.json
+#   --mode ids : full pass, but store only the ids of live ads (ids.json) so the site can drop removed ones
+# Small files instead of 120 MB per run -> the repository stops growing.
+NEW_MARGIN = 3 * 3600      # re-take ads a bit older than the last seen one (bumps, late edits)
+NEW_MAX_PAGES = 40         # safety cap per category (150 ads per page)
+FIRST_RUN_PAGES = 3
+
+
+def _load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _write_index(out_dir: Path, **section) -> None:
+    idx = _load_json(out_dir / "index.json", {})
+    if idx.get("version") != 4:
+        idx = {}
+    idx.update({"name": "Berkat.ru parsed data", "version": 4, "source": BASE_URL,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "files": {"new": "new.json", "ids": "ids.json", "state": "state.json"}})
+    idx.update(section)
+    _write_json(out_dir / "index.json", idx)
+
+
+async def export_new(out_dir: Path, concurrency: int) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state = _load_json(out_dir / "state.json", {})
+    started = time.time()
+    found: dict[int, dict] = {}
+    async with Fetcher(concurrency=concurrency) as fetcher:
+        for cat in CATEGORIES:
+            slug, since = cat["slug"], state.get(cat["slug"])
+            cutoff = (since - NEW_MARGIN) if since else None
+            max_ts, pages = since or 0, 0
+            for n in range(1, NEW_MAX_PAGES + 1):
+                url = f"{BASE_URL}/{slug}" + (f"?page={n}" if n > 1 else "")
+                _, html = await fetcher.get(url)
+                if not html:
+                    break
+                page = parse_list_page(html, slug)
+                pages = n
+                fresh = 0
+                for ad in page.ads:
+                    ts = ad.get("ts") or 0
+                    max_ts = max(max_ts, ts)
+                    if cutoff is None or ts >= cutoff or ad.get("pinned"):
+                        found.setdefault(ad["id"], ad)
+                        if not ad.get("pinned"):
+                            fresh += 1
+                if n >= page.last_page:
+                    break
+                if cutoff is None and n >= FIRST_RUN_PAGES:
+                    break
+                if cutoff is not None and fresh == 0:  # the whole page is older than what we already have
+                    break
+            if max_ts:
+                state[slug] = max_ts
+            print(f"[{cat['name']}] страниц {pages}, новых {sum(1 for a in found.values() if a['cat'] == slug)}")
+    records = sorted((_export_record(a) for a in found.values()), key=lambda r: r["published_ts"] or 0, reverse=True)
+    now = datetime.now(timezone.utc).isoformat()
+    _write_json(out_dir / "new.json", {"updated_at": now, "count": len(records), "ads": records})
+    _write_json(out_dir / "state.json", state)
+    _write_index(out_dir, new={"updated_at": now, "count": len(records)})
+    print(f"Готово: {len(records)} новых/обновлённых за {time.time() - started:.0f} c")
+
+
+async def export_ids(out_dir: Path, concurrency: int) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state = _load_json(out_dir / "state.json", {})
+    started = time.time()
+    cats = {}
+    async with Fetcher(concurrency=concurrency) as fetcher:
+        for cat in CATEGORIES:
+            ads, ok, total = await crawl_category(fetcher, cat["slug"])
+            ids = sorted({a["id"] for a in ads})
+            ts = max((a.get("ts") or 0 for a in ads), default=0)
+            if ts:
+                state[cat["slug"]] = max(state.get(cat["slug"], 0), ts)
+            cats[cat["slug"]] = {"ids": ids, "pages_ok": ok, "pages": total}
+            print(f"[{cat['name']}] {len(ids)} id, страниц {ok}/{total}")
+    if not sum(len(c["ids"]) for c in cats.values()):
+        raise SystemExit("Полный проход ничего не нашёл — ids.json не трогаем")
+    now = datetime.now(timezone.utc).isoformat()
+    _write_json(out_dir / "ids.json", {"updated_at": now, "categories": cats})
+    _write_json(out_dir / "state.json", state)
+    _write_index(out_dir, ids={"updated_at": now, "count": sum(len(c["ids"]) for c in cats.values())})
+    print(f"Готово: {sum(len(c['ids']) for c in cats.values())} живых объявлений за {time.time() - started:.0f} c")
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Berkat.ru → paginated JSON")
+    ap = argparse.ArgumentParser(description="Berkat.ru → JSON for berkatnew.ru")
     ap.add_argument("--out", default="parsed_data")
-    ap.add_argument("--pages", type=int, default=None, help="max list pages per category")
+    ap.add_argument("--mode", choices=("new", "ids", "full"), default="new",
+                    help="new: only new ads (twice a day); ids: ids of live ads (weekly); full: old full export")
+    ap.add_argument("--pages", type=int, default=None, help="full mode: max list pages per category")
     ap.add_argument("--concurrency", type=int, default=4)
     args = ap.parse_args()
-    asyncio.run(export(Path(args.out), args.pages, args.concurrency))
+    if args.mode == "new":
+        asyncio.run(export_new(Path(args.out), args.concurrency))
+    elif args.mode == "ids":
+        asyncio.run(export_ids(Path(args.out), args.concurrency))
+    else:
+        asyncio.run(export(Path(args.out), args.pages, args.concurrency))
 
 
 if __name__ == "__main__":
