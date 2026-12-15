@@ -39,3 +39,21 @@
 http://45.90.16.220 {
 	redir https://45-90-16-220.sslip.io{uri} permanent
 }
+
+# School Abu Doors (контейнер abudoors-app из /opt/abudoors)
+school-abu-doors-06.ru, www.school-abu-doors-06.ru {
+	encode zstd gzip
+	header -Server
+	@www host www.school-abu-doors-06.ru
+	redir @www https://school-abu-doors-06.ru{uri} permanent
+	reverse_proxy abudoors-app:8000 {
+		flush_interval -1
+		lb_try_duration 15s
+		lb_try_interval 250ms
+	}
+}
+
+# временный адрес школы -> основной домен (без дублей для поисковиков)
+school.45-90-16-220.sslip.io {
+	redir https://school-abu-doors-06.ru{uri} permanent
+}

@@ -39,6 +39,11 @@ DETAIL_TTL = 6 * 3600
 SITE_NAME = os.environ.get("SITE_NAME", "Berkat New")
 IMG_WIDTHS = (240, 400, 640, 960)
 ROLE = os.environ.get("ROLE", "all")  # all | web | crawler
+# Data source: berkat.ru directly, or the JSON that the GitHub Action of TETRIX8/berkatnew publishes
+# (parsed_data/, parser v3). "auto" = GitHub data whenever it is newer + direct crawl while berkat.ru answers.
+SOURCE = os.environ.get("SOURCE", "auto")  # auto | direct | github
+GITHUB_DATA = os.environ.get("GITHUB_DATA",
+                             "https://raw.githubusercontent.com/TETRIX8/berkatnew/main/parsed_data").rstrip("/")
 
 pool = ThreadPoolExecutor(max_workers=2)
 
@@ -133,10 +138,10 @@ VALUES(:id,:url,:title,:text,:cat,:sub,:sub_name,:brand,:price,:price_raw,:autho
        :photos_json,:nphotos,:pinned,:now,:now)
 ON CONFLICT(id) DO UPDATE SET
   url=excluded.url, title=excluded.title, text=excluded.text, cat=excluded.cat, sub=excluded.sub,
-  sub_name=excluded.sub_name, brand=excluded.brand, price=excluded.price, price_raw=excluded.price_raw,
+  sub_name=excluded.sub_name, price=excluded.price, price_raw=excluded.price_raw,
   author=COALESCE(excluded.author, ads.author), phone=excluded.phone, city=excluded.city, views=excluded.views,
   comments=excluded.comments, ts=COALESCE(excluded.ts, ads.ts), photos=excluded.photos, nphotos=excluded.nphotos,
-  pinned=excluded.pinned, last_seen=excluded.last_seen,
+  pinned=excluded.pinned, last_seen=excluded.last_seen, brand=COALESCE(excluded.brand, ads.brand),
   detail_ts=CASE WHEN ads.title IS NOT excluded.title OR ads.text IS NOT excluded.text THEN NULL ELSE ads.detail_ts END
 """
 
@@ -236,15 +241,122 @@ async def crawl(full: bool):
         crawl_state["progress"] = ""
 
 
+# ------------------------------------------------- source health + GitHub data
+src_state = {"down_until": 0.0}
+
+
+def source_down() -> bool:
+    return time.time() < src_state["down_until"]
+
+
+def mark_source_down(sec=600):
+    src_state["down_until"] = time.time() + sec
+
+
+async def source_alive() -> bool:
+    """berkat.ru blocks some server IPs: a cheap probe so we don't spend 20 min on timeouts every cycle."""
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": bp.USER_AGENT}) as s:
+            async with s.get(bp.BASE_URL + "/", timeout=aiohttp.ClientTimeout(total=12)) as r:
+                return r.status < 500
+    except Exception:
+        return False
+
+
+def _rel(u: str | None) -> str | None:
+    if not u:
+        return None
+    return u[len(bp.BASE_URL):] if u.startswith(bp.BASE_URL) else u
+
+
+def gh_record_to_ad(r: dict) -> dict | None:
+    """parsed_data record (berkat_parser_v2.py v3 _export_record) -> the dict save_ads() expects."""
+    if not r.get("id") or not r.get("title"):
+        return None
+    cat = (r.get("category_url") or "").rstrip("/").rsplit("/", 1)[-1]
+    big, th = r.get("photos") or [], r.get("thumbs") or []
+    photos = [[_rel(th[i]) if i < len(th) and th[i] else _rel(b), _rel(b)] for i, b in enumerate(big) if b]
+    return {
+        "id": int(r["id"]), "url": r.get("url") or f"{bp.BASE_URL}/{r['id']}.html", "title": r["title"],
+        "text": r.get("description") or "", "cat": cat, "sub": r.get("subcategory_slug"),
+        "sub_name": r.get("subcategory"), "brand": None, "price": r.get("price_value"),
+        "price_raw": r.get("price") or None, "author": r.get("author"), "phone": r.get("phone"),
+        "city": r.get("location") or None, "views": r.get("views") or 0, "comments": r.get("comments") or 0,
+        "ts": r.get("published_ts"), "photos": photos, "pinned": bool(r.get("pinned")),
+    }
+
+
+async def crawl_github() -> bool:
+    """Import the latest GitHub Action export if it is newer than what we have. True if something was imported."""
+    if crawl_state["running"]:
+        return False
+    started = int(time.time())
+    timeout = aiohttp.ClientTimeout(total=120)
+    async with aiohttp.ClientSession(headers={"User-Agent": "berkatnew-importer"}) as s:
+        async def get(name):
+            for attempt in range(3):
+                try:
+                    async with s.get(f"{GITHUB_DATA}/{name}", timeout=timeout) as r:
+                        if r.status == 200:
+                            return json.loads(await r.read())
+                        print(f"[github] {name}: HTTP {r.status}")
+                except Exception as exc:
+                    print(f"[github] {name}: {exc!r}")
+                await asyncio.sleep(3 * (attempt + 1))
+            return None
+
+        idx = await get("index.json")
+        if not idx or (idx.get("version") or 0) < 3:
+            print("[github] index.json missing or old format (needs parser v3)")
+            return False
+        if idx.get("updated_at") == kv_get("github_updated_at"):
+            return False
+        crawl_state["running"] = "github"
+        total = 0
+        try:
+            for c in idx.get("categories", []):
+                crawl_state["progress"] = f"github: {c.get('name')}"
+                ads, ok = [], 0
+                for page in c.get("pages", []):
+                    data = await get(f"{c['directory'].rstrip('/')}/{page}")
+                    if data is None:
+                        continue
+                    ok += 1
+                    ads += [a for a in map(gh_record_to_ad, data) if a]
+                if not ads:
+                    continue
+                total += await asyncio.get_running_loop().run_in_executor(pool, save_ads, ads)
+                cat = ads[0]["cat"]
+                # the export is a full pass: ads that vanished from it are gone from the source
+                src_ok = c.get("source_pages_ok") or 0
+                if ok == len(c.get("pages", [])) and src_ok and src_ok >= (c.get("source_pages") or 0) * 0.97:
+                    with db:
+                        gone = db.execute("DELETE FROM ads WHERE cat=? AND last_seen<?", (cat, started)).rowcount
+                    if gone:
+                        print(f"[github] {cat}: удалено исчезнувших {gone}")
+                print(f"[github] {cat}: {len(ads)} ads, files {ok}/{len(c.get('pages', []))}")
+            kv_set("github_updated_at", idx.get("updated_at"))
+            kv_set("last_crawl_at", int(time.time()))
+            kv_set("last_full_at", int(time.time()))
+            refresh_meta()
+            print(f"[github] done: {total} ads from export {idx.get('updated_at')} in {int(time.time()) - started}s")
+            return total > 0
+        finally:
+            crawl_state["running"] = None
+            crawl_state["progress"] = ""
+
+
 async def scheduler(app=None):
     await asyncio.sleep(2)
     while True:
         try:
-            last_full = kv_get("last_full_at") or 0
-            if time.time() - last_full > FULL_EVERY:
-                await crawl(full=True)
-            else:
-                await crawl(full=False)
+            if SOURCE in ("auto", "github"):
+                await crawl_github()
+            if SOURCE == "direct" or (SOURCE == "auto" and await source_alive()):
+                last_full = kv_get("last_full_at") or 0
+                await crawl(full=time.time() - last_full > FULL_EVERY)
+            elif SOURCE == "auto":
+                print("[direct] berkat.ru недоступен с сервера — данные только из GitHub")
         except Exception as exc:
             print("scheduler:", exc)
         await asyncio.sleep(QUICK_EVERY)
@@ -377,7 +489,7 @@ def query_ads(p) -> dict:
 def json_resp(data, max_age=30):
     return web.json_response(
         data, dumps=lambda d: json.dumps(d, ensure_ascii=False, separators=(",", ":")),
-        headers={"Cache-Control": f"public, max-age={max_age}"},
+        headers={"Cache-Control": f"public, max-age={max_age}", "X-Robots-Tag": "noindex"},
     )
 
 
@@ -401,18 +513,7 @@ def cache_clear():
 
 
 async def api_home(request):
-    def build():
-        latest = query_ads({"limit": 24, "photo": "1"})["items"]
-        popular = [card(r) for r in db.execute(
-            f"SELECT {CARD_COLS} FROM ads WHERE ts>=? AND nphotos>0 AND pinned=0 ORDER BY views DESC LIMIT 16",
-            (int(time.time()) - 3 * 86400,))]
-        cars = query_ads({"cat": "avto", "sub": "legkovye-avtomobili", "photo": "1", "limit": 12})["items"]
-        realty = query_ads({"cat": "nedvizhimost", "photo": "1", "limit": 12})["items"]
-        return {"latest": latest, "popular": popular, "cars": cars, "realty": realty}
-    if not _home["d"] or time.time() - _home["t"] > 120:
-        _home["d"] = await asyncio.get_running_loop().run_in_executor(pool, build)
-        _home["t"] = time.time()
-    return json_resp(_home["d"], 60)
+    return json_resp(await asyncio.get_running_loop().run_in_executor(pool, home_data), 60)
 
 
 detail_sem = asyncio.Semaphore(3)
@@ -420,6 +521,8 @@ http: aiohttp.ClientSession | None = None
 
 
 async def fetch_detail(row) -> dict | None:
+    if source_down():
+        return None
     async with detail_sem:
         try:
             async with http.get(row["url"], timeout=aiohttp.ClientTimeout(total=8)) as r:
@@ -429,6 +532,7 @@ async def fetch_detail(row) -> dict | None:
                     return None
                 body = (await r.read()).decode("utf-8", errors="replace")
         except (aiohttp.ClientError, asyncio.TimeoutError):
+            mark_source_down()
             return None
     return await asyncio.get_running_loop().run_in_executor(pool, bp.parse_detail_page, body)
 
@@ -494,16 +598,7 @@ async def api_ad(request):
             row = db.execute("SELECT * FROM ads WHERE id=?", (ad_id,)).fetchone() or row
         else:
             pending = True
-    ad = full_ad(row)
-    ad["pending"] = pending
-    similar = [card(r) for r in db.execute(
-        f"SELECT {CARD_COLS} FROM ads WHERE cat=? AND sub IS ? AND id<>? AND nphotos>0 ORDER BY ts DESC LIMIT 12",
-        (row["cat"], row["sub"], ad_id))]
-    same_author = []
-    if row["phone"]:
-        same_author = [card(r) for r in db.execute(
-            f"SELECT {CARD_COLS} FROM ads WHERE phone=? AND id<>? ORDER BY ts DESC LIMIT 8", (row["phone"], ad_id))]
-    return json_resp({"ad": ad, "similar": similar, "same_author": same_author}, 5 if pending else 60)
+    return json_resp(ad_payload(row, pending), 5 if pending else 60)
 
 
 async def api_suggest(request):
@@ -546,13 +641,16 @@ async def img_proxy(request):
     headers = {"Cache-Control": "public, max-age=2592000, immutable", "Content-Type": "image/webp"}
     if fp.exists():
         return web.FileResponse(fp, headers=headers)
+    original = f"{bp.BASE_URL}/{path}"
+    if source_down():
+        raise web.HTTPFound(original, headers={"Cache-Control": "public, max-age=600"})
     fut = img_inflight.get(key)
     if fut is None:
         fut = asyncio.get_running_loop().create_future()
         img_inflight[key] = fut
         try:
             async with img_sem:
-                async with http.get(f"{bp.BASE_URL}/{path}", timeout=aiohttp.ClientTimeout(total=15)) as r:
+                async with http.get(original, timeout=aiohttp.ClientTimeout(total=15, sock_connect=5)) as r:
                     if r.status != 200:
                         raise web.HTTPNotFound()
                     raw = await r.read()
@@ -565,6 +663,9 @@ async def img_proxy(request):
         except Exception as exc:
             fut.set_exception(exc)
             fut.exception()  # mark retrieved
+            if isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError)):
+                mark_source_down()
+                raise web.HTTPFound(original, headers={"Cache-Control": "public, max-age=600"})
             raise web.HTTPNotFound() if not isinstance(exc, web.HTTPException) else exc
         finally:
             img_inflight.pop(key, None)
@@ -577,68 +678,604 @@ async def img_proxy(request):
 
 
 # ------------------------------------------------------------- SPA + SEO
+# Every page is server-rendered for search engines (title/description/canonical/OG/JSON-LD + real HTML
+# content in <main>), and the SPA boots from the same data embedded as window.__SSR (no second request).
+CANON = os.environ.get("CANONICAL_URL", "https://berkatnew.ru").rstrip("/")
+CANON_HOST = CANON.split("://", 1)[1]
+CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "tetrixuno@gmail.com")
+NO_PRODUCT_CATS = {"rabota", "uslugi", "poisk-lyudei-vstrechi", "islam", "besplatno"}
+MSK = 3 * 3600
+MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+BOT_RE = re.compile(r"bot|crawl|spider|slurp|yandex|google|bing|mail\.ru|facebookexternalhit|telegram|whatsapp|vkshare",
+                    re.I)
+ROOT_FILES = re.compile(r"^[\w.-]+\.(?:ico|png|svg|webmanifest|html|txt)$")
+
 INDEX_TPL = ""
 _index_mtime = 0.0
+_page_cache: dict[str, tuple[float, str, int]] = {}  # rendered HTML of hot pages (home), 60 s
+SITE_RU = "Беркат Нью"
 
 
 def load_index():
-    """index.html is re-read when it changes on disk, so frontend deploys need no restart."""
+    """index.html is re-read when it changes on disk, so frontend deploys need no restart.
+    style.css is inlined into the page: one render-blocking request less (PageSpeed)."""
     global INDEX_TPL, _index_mtime
-    p = WEB / "index.html"
-    m = p.stat().st_mtime
+    p, css = WEB / "index.html", WEB / "assets" / "style.css"
+    m = p.stat().st_mtime + (css.stat().st_mtime if css.is_file() else 0)
     if m != _index_mtime:
-        INDEX_TPL, _index_mtime = p.read_text(encoding="utf-8"), m
+        tpl = p.read_text(encoding="utf-8")
+        if css.is_file():
+            tpl = re.sub(r'<link rel="stylesheet" href="/assets/style\.css[^"]*">',
+                         lambda _: "<style>" + css.read_text(encoding="utf-8") + "</style>", tpl, count=1)
+        INDEX_TPL, _index_mtime = tpl, m
+        _page_cache.clear()
 
 
-def page_meta(path: str) -> tuple[str, str, str | None]:
-    title = f"{SITE_NAME} — доска объявлений Ингушетии"
-    desc = ("Свежие объявления Ингушетии: авто, недвижимость, работа, услуги и тысячи товаров. "
-            "Удобный поиск, фильтры и обновление каждые 10 минут.")
-    image = None
-    m = re.match(r"^/ad/(\d+)", path)
-    if m:
-        r = db.execute("SELECT title, text, price_raw, city, photos FROM ads WHERE id=?", (int(m.group(1)),)).fetchone()
-        if r:
-            title = f"{r['title']} — {r['price_raw'] or 'цена не указана'} · {SITE_NAME}"
-            desc = (f"{r['city'] + ': ' if r['city'] else ''}{r['text'] or ''}")[:220]
-            photos = json.loads(r["photos"] or "[]")
+def e(s) -> str:
+    return html.escape(str(s if s is not None else ""), quote=True)
+
+
+def fnum(n) -> str:
+    return f"{int(n or 0):,}".replace(",", "\u00a0")
+
+
+def plural(n, one, few, many) -> str:
+    n = abs(int(n or 0))
+    m10, m100 = n % 10, n % 100
+    return one if m10 == 1 and m100 != 11 else few if 2 <= m10 <= 4 and not 12 <= m100 <= 14 else many
+
+
+def n_ads(n) -> str:
+    return f"{fnum(n)} {plural(n, 'объявление', 'объявления', 'объявлений')}"
+
+
+def currency(ad) -> tuple[str, str]:
+    raw = (ad["price_raw"] or "").lower()
+    if "$" in raw or "дол" in raw:
+        return " $", "USD"
+    if "€" in raw or "евро" in raw:
+        return " €", "EUR"
+    return " ₽", "RUB"
+
+
+def price_text(ad) -> str | None:
+    if ad["price"] and ad["price"] >= 100:  # sellers often put 1-99 as a placeholder
+        return fnum(ad["price"]) + currency(ad)[0]
+    return None
+
+
+def fdate(ts, long=False) -> str:
+    if not ts:
+        return ""
+    t = time.gmtime(ts + MSK)
+    s = f"{t.tm_mday} {MONTHS[t.tm_mon - 1]} {t.tm_year}"
+    return s + (f" в {t.tm_hour:02d}:{t.tm_min:02d}" if long else "")
+
+
+def iso(ts) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S+03:00", time.gmtime((ts or time.time()) + MSK))
+
+
+def img_url(path, w=400) -> str:
+    return f"/img/{path.lstrip('/')}?w={w}" if path else ""
+
+
+def clean_text(s, n=None) -> str:
+    s = re.sub(r"\s+", " ", s or "").strip()
+    if n and len(s) > n:
+        s = s[:n].rsplit(" ", 1)[0].rstrip(",.;:-–— ") + "…"
+    return s
+
+
+def ld_json(obj) -> str:
+    return ('<script type="application/ld+json">'
+            + json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/") + "</script>")
+
+
+# Headings for the most searched sections (Yandex Wordstat, Dec 2026: «беркат авто», «беркат работа/вакансии»,
+# «беркат сельское хозяйство», «беркат животные», «беркат участки», «беркат квартира», «беркат бесплатно»…)
+CAT_SEO = {
+    "avto": "Авто и транспорт в Ингушетии — продажа машин с пробегом",
+    "avto/legkovye-avtomobili": "Авто с пробегом в Ингушетии — продажа машин",
+    "rabota": "Работа в Ингушетии — свежие вакансии",
+    "rabota/vakansii": "Вакансии в Ингушетии — свежая работа",
+    "rabota/ischu-rabotu": "Ищу работу в Ингушетии — резюме",
+    "nedvizhimost": "Недвижимость в Ингушетии — квартиры, дома, участки",
+    "nedvizhimost/kvartira": "Квартиры в Ингушетии — продажа и аренда",
+    "nedvizhimost/dom": "Дома в Ингушетии — продажа и аренда",
+    "nedvizhimost/zemelnyi-uchastok": "Земельные участки в Ингушетии",
+    "selskoe-hozjaistvo": "Сельское хозяйство в Ингушетии — животные, птица, корма",
+    "selskoe-hozjaistvo/zhivotnye": "Животные в Ингушетии — продажа скота",
+    "telefony/telefony": "Телефоны в Ингушетии — купить бу и новые",
+    "besplatno": "Бесплатные объявления Ингушетии — отдам даром",
+    "raznoe": "Разное — объявления Ингушетии",
+}
+
+
+def top_cities(n=5) -> str:
+    names = [c["name"] for c in META.get("cities", [])[:n]]
+    return ", ".join(names) if names else "Магас, Назрань, Карабулак, Малгобек, Сунжа"
+
+
+def find_cat(slug):
+    return next((c for c in META.get("categories", []) if c["slug"] == slug), None)
+
+
+def ssr_card(c: dict) -> str:
+    p = price_text(c)
+    photo = (f'<img src="{img_url(c["photo"], 400)}" srcset="{img_url(c["photo"], 240)} 240w, {img_url(c["photo"], 400)} 400w" '
+             f'sizes="(max-width:720px) 48vw, 260px" alt="{e(c["title"])}" loading="lazy" decoding="async">'
+             if c["photo"] else '<div class="noimg"></div>')
+    meta = " · ".join(x for x in (c.get("city") or c.get("sub_name"), fdate(c["ts"])) if x)
+    return (f'<article class="card"><div class="card-img ok">{photo}</div><div class="card-b">'
+            f'<div class="price{"" if p else " none"}">{p or "Цена договорная"}</div>'
+            f'<a class="card-t stretch" href="/ad/{c["id"]}">{e(c["title"])}</a>'
+            f'<div class="card-m"><span>{e(meta)}</span></div></div></article>')
+
+
+def grid(cards) -> str:
+    return '<div class="grid">' + "".join(ssr_card(c) for c in cards) + "</div>" if cards else ""
+
+
+def crumbs(items) -> tuple[str, dict]:
+    """items: [(name, path)], the last one is the current page."""
+    parts = ['<a href="/">Главная</a>']
+    for i, (name, path) in enumerate(items):
+        parts.append(f"<span>{e(name)}</span>" if i == len(items) - 1 else f'<a href="{path}">{e(name)}</a>')
+    ld = {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [
+        {"@type": "ListItem", "position": i + 1, "name": n, "item": CANON + p}
+        for i, (n, p) in enumerate([("Главная", "/")] + list(items))]}
+    return '<div class="crumbs">' + "<i>/</i>".join(parts) + "</div>", ld
+
+
+def item_list(cards) -> dict:
+    return {"@context": "https://schema.org", "@type": "ItemList", "itemListElement": [
+        {"@type": "ListItem", "position": i + 1, "url": f"{CANON}/ad/{c['id']}", "name": c["title"]}
+        for i, c in enumerate(cards)]}
+
+
+def meta_payload() -> dict:
+    return {**META, "crawl": crawl_state, "seo": CAT_SEO}
+
+
+def home_data() -> dict:
+    if not _home["d"] or time.time() - _home["t"] > 120:
+        latest = query_ads({"limit": 24, "photo": "1"})["items"]
+        popular = [card(r) for r in db.execute(
+            f"SELECT {CARD_COLS} FROM ads WHERE ts>=? AND nphotos>0 AND pinned=0 ORDER BY views DESC LIMIT 16",
+            (int(time.time()) - 3 * 86400,))]
+        cars = query_ads({"cat": "avto", "sub": "legkovye-avtomobili", "photo": "1", "limit": 12})["items"]
+        realty = query_ads({"cat": "nedvizhimost", "photo": "1", "limit": 12})["items"]
+        _home["d"], _home["t"] = {"latest": latest, "popular": popular, "cars": cars, "realty": realty}, time.time()
+    return _home["d"]
+
+
+def ad_payload(row, pending: bool) -> dict:
+    ad_id = row["id"]
+    ad = full_ad(row)
+    ad["pending"] = pending
+    similar = [card(r) for r in db.execute(
+        f"SELECT {CARD_COLS} FROM ads WHERE cat=? AND sub IS ? AND id<>? AND nphotos>0 ORDER BY ts DESC LIMIT 12",
+        (row["cat"], row["sub"], ad_id))]
+    same_author = []
+    if row["phone"]:
+        same_author = [card(r) for r in db.execute(
+            f"SELECT {CARD_COLS} FROM ads WHERE phone=? AND id<>? ORDER BY ts DESC LIMIT 8", (row["phone"], ad_id))]
+    return {"ad": ad, "similar": similar, "same_author": same_author}
+
+
+def new_page(**kw) -> dict:
+    pg = {"status": 200, "title": f"{SITE_NAME} — доска объявлений Ингушетии", "desc": "", "image": None,
+          "robots": "index, follow, max-image-preview:large", "body": "", "ld": [], "ssr": {}, "og_type": "website"}
+    pg.update(kw)
+    return pg
+
+
+def page_404(text="Возможно, ссылка устарела или страница была удалена.", status=404, title="Страница не найдена"):
+    return new_page(status=status, title=f"{title} — {SITE_NAME}", desc=text, robots="noindex, follow",
+                    body=f'<div class="wrap empty"><h1>{e(title)}</h1><p>{e(text)}</p>'
+                         f'<a class="btn btn-p" href="/cats">Открыть каталог</a></div>')
+
+
+def rights_body() -> str:
+    m = e(CONTACT_EMAIL)
+    return f"""<div class="wrap page-h"><div class="crumbs"><a href="/">Главная</a><i>/</i><span>Правообладателям</span></div>
+<h1>Правообладателям и контакты</h1></div>
+<div class="wrap prose">
+<p>{SITE_NAME} — информационный агрегатор объявлений Ингушетии. Объявления автоматически собираются из открытых
+источников (сайт <a href="https://berkat.ru" target="_blank" rel="noopener nofollow">berkat.ru</a>), у каждого объявления
+есть ссылка на оригинал. Ответственность за содержание объявлений несут их авторы.</p>
+<h2>Как удалить материал</h2>
+<p>Если вы правообладатель или автор объявления и считаете, что материал нарушает ваши права, напишите нам на
+<a href="mailto:{m}"><b>{m}</b></a>. В письме укажите:</p>
+<ul>
+<li>ссылку на страницу {SITE_NAME} (например, <code>{e(CANON)}/ad/123456</code>);</li>
+<li>какой материал нарушает права (текст, фотографии, контакты);</li>
+<li>документ или иное подтверждение ваших прав на материал;</li>
+<li>ваши контактные данные для ответа.</li>
+</ul>
+<p>Мы рассмотрим обращение и удалим материал, если права подтвердятся. Объявления, снятые с публикации на
+источнике, удаляются с сайта автоматически при следующем обновлении.</p>
+<h2>Контакты</h2>
+<p>Электронная почта: <a href="mailto:{m}">{m}</a></p>
+</div>"""
+
+
+def build_page(path: str, query: dict, row=None, gone=False) -> dict:
+    total = META.get("total", 0)
+    noindex_q = "noindex, follow" if query else None
+    parts = [p for p in path.split("/") if p]
+
+    if not parts:  # home
+        cats = [c for c in META.get("categories", []) if c["count"]]
+        data = home_data()
+        body = (f'<section class="wrap page-h"><h1>Свежие объявления Ингушетии — {SITE_RU}</h1>'
+                f'<p>{n_ads(total)} — транспорт, недвижимость, работа, услуги, телефоны и тысячи товаров. '
+                f'Новые объявления каждые 10 минут.</p></section>'
+                f'<section class="wrap sec"><div class="sec-h"><h2>Категории</h2></div><div class="cats">'
+                + "".join(f'<a class="cat" href="/c/{c["slug"]}"><div><b>{e(c["name"])}</b><br>'
+                          f'<small>{fnum(c["count"])}</small></div></a>' for c in cats)
+                + '</div></section><section class="wrap sec"><div class="sec-h"><h2>Свежие объявления</h2></div>'
+                + grid(data["latest"]) + "</section>")
+        ld = [{"@context": "https://schema.org", "@type": "WebSite", "name": SITE_NAME, "alternateName": "Беркат Нью",
+               "url": CANON + "/", "inLanguage": "ru-RU",
+               "potentialAction": {"@type": "SearchAction", "target": CANON + "/search?q={search_term_string}",
+                                   "query-input": "required name=search_term_string"}},
+              {"@context": "https://schema.org", "@type": "Organization", "name": SITE_NAME, "url": CANON + "/",
+               "logo": CANON + "/icon-512.png", "email": CONTACT_EMAIL,
+               "contactPoint": {"@type": "ContactPoint", "email": CONTACT_EMAIL, "contactType": "customer support",
+                                "availableLanguage": "Russian"}}]
+        return new_page(
+            title=f"{SITE_RU} — свежие объявления Ингушетии: авто, работа, недвижимость",
+            desc=(f"{SITE_RU}: {n_ads(total)} Ингушетии — авто с пробегом, работа и вакансии, квартиры, дома и "
+                  f"земельные участки, сельское хозяйство. Свежие объявления каждые 10 минут."),
+            robots=noindex_q or "index, follow, max-image-preview:large", body=body, ld=ld,
+            ssr={"/api/home": data})
+
+    if parts[0] == "c" and len(parts) in (2, 3):
+        c = find_cat(parts[1])
+        sub = parts[2] if len(parts) == 3 else None
+        s = next((x for x in c["subs"] if x["slug"] == sub), None) if c and sub else None
+        if not c or (sub and not s):
+            return page_404()
+        name, count = (s["name"], s["count"]) if s else (c["name"], c["count"])
+        items = query_ads({"cat": c["slug"], "sub": sub, "limit": 24})["items"]
+        seo = CAT_SEO.get(f"{c['slug']}/{sub}" if s else c["slug"])
+        cr = [(c["name"], f"/c/{c['slug']}")] + ([(s["name"], f"/c/{c['slug']}/{sub}")] if s else [])
+        ch, bl = crumbs(cr)
+        subs = "".join(f'<a class="chip{" on" if x["slug"] == sub else ""}" href="/c/{c["slug"]}/{x["slug"]}">'
+                       f'{e(x["name"])} <small>{fnum(x["count"])}</small></a>' for x in c["subs"])
+        body = (f'<div class="wrap page-h">{ch}<h1>{e(seo or name + " в Ингушетии")} <small>{fnum(count)}</small></h1>'
+                + (f'<div class="subs">{subs}</div>' if subs else "") + "</div>"
+                + f'<div class="wrap" style="padding-bottom:30px">{grid(items)}</div>')
+        parent = f" ({c['name']})" if s else ""
+        return new_page(
+            title=f"{seo or name + ' в Ингушетии'} — {n_ads(count)} | {SITE_RU}",
+            desc=(f"{seo or name + parent + ' в Ингушетии'}: {n_ads(count)} с фото, ценами и телефонами продавцов. "
+                  f"Свежие объявления каждые 10 минут — {top_cities()}."),
+            robots=noindex_q or "index, follow, max-image-preview:large", body=body,
+            ld=[bl, item_list(items)] if items else [bl])
+
+    if parts[0] == "ad" and len(parts) == 2 and parts[1].isdigit():
+        if gone:
+            return page_404("Объявление снято с публикации автором.", 410, "Объявление снято с публикации")
+        if row is None:
+            return page_404("Объявление не найдено или уже снято с публикации.", 404, "Объявление не найдено")
+        payload = ad_payload(row, pending=not row["detail_ts"] or time.time() - row["detail_ts"] > DETAIL_TTL)
+        ad = payload["ad"]
+        c = find_cat(ad["cat"]) or {"name": bp.CATEGORY_NAMES.get(ad["cat"], ad["cat"]), "slug": ad["cat"]}
+        cr = [(c["name"], f"/c/{ad['cat']}")]
+        if ad["sub"] and ad["sub_name"]:
+            cr.append((ad["sub_name"], f"/c/{ad['cat']}/{ad['sub']}"))
+        cr.append((ad["title"], f"/ad/{ad['id']}"))
+        ch, bl = crumbs(cr)
+        text = ad["full_text"] or ad["text"] or ""
+        p = price_text(ad)
+        photos = [ph[1] for ph in ad["photos"]]
+        city = ad["city"] or ""
+        gal = "".join(f'<img src="{img_url(ph, 960 if i == 0 else 640)}" alt="{e(ad["title"])} — фото {i + 1}"'
+                      f'{"" if i == 0 else " loading=lazy"} decoding="async">' for i, ph in enumerate(photos[:10]))
+        props = "".join(f'<div class="prop"><span>{e(k)}</span><b>{e(v)}</b></div>' for k, v in ad["props"])
+        desc_html = "<br>".join(e(line) for line in text.splitlines())
+        body = (f'<div class="wrap page-h" style="padding-bottom:12px">{ch}</div><div class="wrap ad">'
+                f'<div class="ad-gal">{gal}</div><div class="ad-body">'
+                + (f'<h2>Характеристики</h2><div class="props">{props}</div>' if props else "")
+                + (f'<h2>Описание</h2><div class="desc">{desc_html}</div>' if text else "")
+                + f'</div><aside class="ad-side"><div class="panel"><div class="ad-price">{p or "Цена не указана"}</div>'
+                f'<h1 class="ad-title">{e(ad["title"])}</h1><div class="ad-meta">'
+                + (f'<span class="meta-i">{e(city)}</span>' if city else "")
+                + f'<span class="meta-i">Опубликовано {fdate(ad["ts"], True)}</span>'
+                f'<span class="meta-i">{fnum(ad["views"])} просмотров</span></div></div>'
+                f'<div class="ad-meta"><span class="meta-i">ID {ad["id"]}</span>'
+                f'<a class="meta-i" href="{e(ad["url"])}" rel="noopener nofollow" target="_blank">Оригинал на berkat.ru</a>'
+                f'<a class="meta-i" href="/rights">Пожаловаться</a></div></aside></div>'
+                + (f'<section class="wrap sec"><div class="sec-h"><h2>Похожие объявления</h2></div>'
+                   f'{grid(payload["similar"])}</section>' if payload["similar"] else ""))
+        ld = [bl]
+        url = f"{CANON}/ad/{ad['id']}"
+        if p and ad["cat"] not in NO_PRODUCT_CATS:
+            offer = {"@type": "Offer", "price": ad["price"], "priceCurrency": currency(ad)[1],
+                     "availability": "https://schema.org/InStock", "url": url}
+            if ad.get("expires"):
+                offer["priceValidUntil"] = time.strftime("%Y-%m-%d", time.gmtime(ad["expires"] + MSK))
+            if city:
+                offer["areaServed"] = {"@type": "City", "name": city}
+            prod = {"@context": "https://schema.org", "@type": "Product", "name": ad["title"], "sku": str(ad["id"]),
+                    "category": " > ".join(n for n, _ in cr[:-1]), "offers": offer,
+                    "description": clean_text(text, 500) or ad["title"]}
             if photos:
-                image = f"/img/{photos[0][1].lstrip('/')}?w=960"
-    m = re.match(r"^/c/([\w-]+)(?:/([\w-]+))?", path)
-    if m and m.group(1) in bp.CATEGORY_NAMES:
-        name = bp.CATEGORY_NAMES[m.group(1)]
-        if m.group(2):
-            r = db.execute("SELECT sub_name FROM ads WHERE cat=? AND sub=? LIMIT 1", (m.group(1), m.group(2))).fetchone()
-            if r and r["sub_name"]:
-                name = f"{r['sub_name']} — {name}"
-        title = f"{name} — объявления Ингушетии · {SITE_NAME}"
-        desc = f"Объявления в категории «{name}»: актуальные цены, фото и контакты продавцов."
-    return title, desc, image
+                prod["image"] = [CANON + img_url(ph, 960) for ph in photos[:6]]
+            if ad.get("brand"):
+                prod["brand"] = {"@type": "Brand", "name": ad["brand"]}
+            ld.append(prod)
+        where = f", {city}" if city else ", Ингушетия"
+        title = f"{ad['title']} — {p or 'цена договорная'}{where} | {SITE_RU}"
+        desc = clean_text(text, 155) or f"{ad['title']}{where}. {c['name']}."
+        if p:
+            desc = clean_text(f"{p}. {desc}", 160)
+        return new_page(title=title, desc=desc, body=body, ld=ld, og_type="product",
+                        image=img_url(photos[0], 960) if photos else None,
+                        ssr={f"/api/ad/{ad['id']}": payload})
+
+    if parts == ["cats"]:
+        cats = [c for c in META.get("categories", []) if c["count"]]
+        ch, bl = crumbs([("Каталог", "/cats")])
+        body = (f'<div class="wrap page-h">{ch}<h1>Каталог объявлений <small>{fnum(total)}</small></h1></div>'
+                '<div class="wrap allcats">' + "".join(
+                    f'<div class="allcat"><a class="allcat-h" href="/c/{c["slug"]}"><div><b>{e(c["name"])}</b>'
+                    f'<small>{n_ads(c["count"])}</small></div></a><ul>'
+                    + "".join(f'<li><a href="/c/{c["slug"]}/{s["slug"]}"><span>{e(s["name"])}</span>'
+                              f'<small>{fnum(s["count"])}</small></a></li>' for s in c["subs"])
+                    + "</ul></div>" for c in cats) + "</div>")
+        return new_page(title=f"Каталог объявлений Ингушетии — все категории | {SITE_RU}",
+                        desc=f"Все категории доски объявлений Ингушетии: {n_ads(total)}. "
+                             "Транспорт, недвижимость, работа, услуги, электроника, мебель и многое другое.",
+                        robots=noindex_q or "index, follow", body=body, ld=[bl])
+
+    if parts == ["rights"]:
+        _, bl = crumbs([("Правообладателям", "/rights")])
+        return new_page(title=f"Правообладателям и контакты — {SITE_NAME}",
+                        desc=f"Как удалить объявление или материал с {SITE_NAME}: напишите на {CONTACT_EMAIL}.",
+                        robots=noindex_q or "index, follow", body=rights_body(), ld=[bl])
+
+    if parts == ["search"]:
+        q = clean_text(query.get("q", ""), 80)
+        return new_page(title=f"{'«' + q + '» — поиск' if q else 'Все объявления'} — {SITE_NAME}",
+                        desc="Поиск по объявлениям Ингушетии.", robots="noindex, follow",
+                        body=f'<div class="wrap page-h"><h1>{e("«" + q + "»" if q else "Все объявления")}</h1></div>')
+
+    if parts == ["fav"]:
+        return new_page(title=f"Избранное — {SITE_NAME}", desc="Сохранённые объявления.", robots="noindex, follow",
+                        body='<div class="wrap page-h"><h1>Избранное</h1></div>')
+
+    return page_404()
+
+
+def is_bot(request) -> bool:
+    return bool(BOT_RE.search(request.headers.get("User-Agent", "")))
 
 
 async def spa(request):
     path = request.path
-    title, desc, image = page_meta(path)
-    host = f"{request.scheme}://{request.host}"
-    meta = (
-        f"<title>{html.escape(title)}</title>\n"
-        f'<meta name="description" content="{html.escape(desc)}">\n'
-        f'<meta property="og:title" content="{html.escape(title)}">\n'
-        f'<meta property="og:description" content="{html.escape(desc)}">\n'
-        f'<meta property="og:type" content="website">\n'
-        f'<meta property="og:url" content="{html.escape(host + path)}">\n'
-        f'<link rel="canonical" href="{html.escape(host + path)}">\n'
-    )
-    if image:
-        meta += f'<meta property="og:image" content="{html.escape(host + image)}">\n'
+    if path != "/" and path.endswith("/"):
+        raise web.HTTPMovedPermanently(path.rstrip("/") + (f"?{request.query_string}" if request.query_string else ""))
+    # the home page is the same for everyone: serve it from a 60 s cache (TTFB for PageSpeed / crawlers)
+    cache_key = path if path == "/" and not request.query_string and request.host.split(":")[0] == CANON_HOST else None
+    if cache_key:
+        load_index()
+        hit = _page_cache.get(cache_key)
+        if hit and time.time() - hit[0] < 60:
+            return web.Response(text=hit[1], status=hit[2], content_type="text/html", headers={"Cache-Control": "no-cache"})
+    if not META:
+        await asyncio.get_running_loop().run_in_executor(pool, refresh_meta)
+    row, gone = None, False
+    m = re.fullmatch(r"/ad/(\d+)", path)
+    if m:
+        ad_id = int(m.group(1))
+        row = db.execute("SELECT * FROM ads WHERE id=?", (ad_id,)).fetchone()
+        # crawlers get the full description and properties right away (users get them via ?wait=1 in the SPA)
+        if row and is_bot(request) and (not row["detail_ts"] or time.time() - row["detail_ts"] > DETAIL_TTL):
+            try:
+                alive = await asyncio.wait_for(asyncio.shield(detail_job(ad_id, row)), 5)
+            except asyncio.TimeoutError:
+                alive = True
+            if not alive:
+                row, gone = None, True
+            else:
+                row = db.execute("SELECT * FROM ads WHERE id=?", (ad_id,)).fetchone()
+    query = {k: v for k, v in request.query.items() if v}
+    pg = await asyncio.get_running_loop().run_in_executor(pool, build_page, path, query, row, gone)
+
+    canonical = CANON + path
+    image = CANON + pg["image"] if pg["image"] else CANON + "/og.png"
+    head = [
+        f"<title>{e(pg['title'])}</title>",
+        f'<meta name="description" content="{e(pg["desc"])}">',
+        f'<meta name="robots" content="{pg["robots"]}">',
+    ]
+    if pg["status"] == 200:
+        head.append(f'<link rel="canonical" href="{e(canonical)}">')
+    head += [
+        f'<meta property="og:site_name" content="{e(SITE_NAME)}">',
+        '<meta property="og:locale" content="ru_RU">',
+        f'<meta property="og:type" content="{pg["og_type"]}">',
+        f'<meta property="og:title" content="{e(pg["title"])}">',
+        f'<meta property="og:description" content="{e(pg["desc"])}">',
+        f'<meta property="og:url" content="{e(canonical)}">',
+        f'<meta property="og:image" content="{e(image)}">',
+    ]
+    if not pg["image"]:
+        head += ['<meta property="og:image:width" content="1200">', '<meta property="og:image:height" content="630">']
+    head += [
+        f'<meta property="og:image:alt" content="{e(pg["title"])}">',
+        '<meta name="twitter:card" content="summary_large_image">',
+        f'<meta name="twitter:title" content="{e(pg["title"])}">',
+        f'<meta name="twitter:description" content="{e(pg["desc"])}">',
+        f'<meta name="twitter:image" content="{e(image)}">',
+    ]
+    head += [ld_json(x) for x in pg["ld"]]
+    ssr = {"/api/meta": meta_payload(), **pg["ssr"]}
+    head.append("<script>window.__SSR=" + json.dumps(ssr, ensure_ascii=False, separators=(",", ":"))
+                .replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029") + "</script>")
+
     load_index()
-    body = INDEX_TPL.replace("<!--META-->", meta)
-    return web.Response(text=body, content_type="text/html",
-                        headers={"Cache-Control": "no-cache"})
+    ftr = "".join(f'<a href="/c/{c["slug"]}">{e(c["name"])}</a>' for c in META.get("categories", []) if c["count"])
+    body = (INDEX_TPL.replace("<!--META-->", "\n".join(head))
+            .replace('<main id="app" tabindex="-1"></main>', f'<main id="app" tabindex="-1">{pg["body"]}</main>')
+            .replace('<div class="ftr-cols" id="ftr-cats"></div>', f'<div class="ftr-cols" id="ftr-cats">{ftr}</div>')
+            .replace('<span id="year"></span>', f'<span id="year">{time.gmtime().tm_year}</span>'))
+    headers = {"Cache-Control": "no-cache"}
+    if request.host.split(":")[0] != CANON_HOST:
+        headers["X-Robots-Tag"] = "noindex"  # temporary/technical hosts must not be indexed
+    if cache_key:
+        _page_cache[cache_key] = (time.time(), body, pg["status"])
+    return web.Response(text=body, status=pg["status"], content_type="text/html", headers=headers)
+
+
+# SEO-analytics scrapers, content harvesters and aggressive crawlers: they only eat server resources and
+# copy the content; search engines and AI *search/answer* bots (which bring visitors, see /llms.txt) stay allowed.
+BLOCKED_BOTS = (
+    "AhrefsBot", "AhrefsSiteAudit", "SemrushBot", "SemrushBot-SA", "SiteAuditBot", "MJ12bot", "DotBot", "BLEXBot",
+    "rogerbot", "SerpstatBot", "serpstatbot", "MegaIndex", "MegaIndex.ru", "LinkpadBot", "SEOkicks", "seoscanners",
+    "DataForSeoBot", "Barkrowler", "BacklinksExtendedBot", "ZoominfoBot", "SeekportBot", "Seekport", "PetalBot",
+    "AspiegelBot", "Bytespider", "CCBot", "Diffbot", "Omgilibot", "omgili", "ImagesiftBot", "img2dataset",
+    "magpie-crawler", "Scrapy", "PiplBot", "SEOlyticsCrawler", "Linguee", "Mail.RU_Bot/Fast", "Sogou web spider",
+    "Baiduspider", "YisouSpider", "360Spider", "coccocbot", "MauiBot", "TurnitinBot", "WotBox", "GrapeshotCrawler",
+    "proximic", "SemanticScholarBot", "Timpibot", "VelenPublicWebCrawler", "Webzio-Extended", "ISSCyberRiskCrawler",
+    "Amazonbot", "FacebookBot", "meta-externalagent", "anthropic-ai", "cohere-ai", "cohere-training-data-crawler",
+)
+AI_SEARCH_BOTS = ("OAI-SearchBot", "ChatGPT-User", "GPTBot", "ClaudeBot", "Claude-User", "Claude-SearchBot",
+                  "PerplexityBot", "Perplexity-User", "Google-Extended", "Applebot", "Applebot-Extended",
+                  "YandexAdditional", "YandexAdditionalBot", "DuckAssistBot", "MistralAI-User")
 
 
 async def robots(request):
-    return web.Response(text="User-agent: *\nAllow: /\n", content_type="text/plain")
+    if request.host.split(":")[0] != CANON_HOST:
+        return web.Response(text="User-agent: *\nDisallow: /\n", content_type="text/plain")
+    rules = "Disallow: /fav\nDisallow: /search\nAllow: /\n"
+    clean = ("Clean-param: city&min&max&days&photo&sort&page&q /c/\n"
+             "Clean-param: utm_source&utm_medium&utm_campaign&utm_content&utm_term&yclid&gclid&fbclid&from /\n")
+    out = [
+        "# Беркат Нью — свежие объявления Ингушетии. Краткое описание сайта для ИИ: /llms.txt\n",
+        f"User-agent: *\n{rules}",
+        f"User-agent: Yandex\n{rules}{clean}",
+        f"User-agent: Googlebot\n{rules}",
+        "User-agent: " + "\nUser-agent: ".join(AI_SEARCH_BOTS) + f"\n{rules}",
+        "# парсеры, SEO-сканеры и сборщики контента\nUser-agent: " + "\nUser-agent: ".join(BLOCKED_BOTS) + "\nDisallow: /\n",
+        f"Sitemap: {CANON}/sitemap.xml\n",
+    ]
+    return web.Response(text="\n".join(out), content_type="text/plain",
+                        headers={"Cache-Control": "public, max-age=3600"})
+
+
+async def llms_txt(request):
+    """llms.txt (llmstxt.org): a short Markdown map of the site for AI assistants and answer engines."""
+    if not META:
+        await asyncio.get_running_loop().run_in_executor(pool, refresh_meta)
+    cats = [c for c in META.get("categories", []) if c["count"]]
+    lines = [
+        f"# {SITE_RU} ({SITE_NAME})",
+        "",
+        f"> {SITE_RU} — доска объявлений Ингушетии: {n_ads(META.get('total', 0))} о продаже авто, квартир, домов и "
+        f"земельных участков, работе и вакансиях, услугах, телефонах, сельском хозяйстве и животных. "
+        f"Города: {top_cities(8)}. Новые объявления появляются автоматически каждые 10 минут.",
+        "",
+        "Сайт бесплатный и без регистрации. Объявления собираются из открытых источников; у каждого есть цена, "
+        "фото, город, дата и контакты продавца (телефон, WhatsApp). Ответственность за содержание несут авторы.",
+        "",
+        "## Главные страницы",
+        "",
+        f"- [Главная — свежие объявления Ингушетии]({CANON}/): популярное, авто, недвижимость, новые объявления",
+        f"- [Каталог всех категорий]({CANON}/cats): все разделы и подразделы со счётчиками",
+        f"- [Правообладателям и контакты]({CANON}/rights): удаление материалов, почта {CONTACT_EMAIL}",
+        "",
+        "## Категории",
+        "",
+    ]
+    for c in cats:
+        subs = ", ".join(f"[{s['name']}]({CANON}/c/{c['slug']}/{s['slug']})" for s in c["subs"] if s["count"])
+        lines.append(f"- [{c['name']} в Ингушетии]({CANON}/c/{c['slug']}): {n_ads(c['count'])}"
+                     + (f". Подразделы: {subs}" if subs else ""))
+    lines += [
+        "",
+        "## Как устроены ссылки",
+        "",
+        f"- Объявление: `{CANON}/ad/<id>` — заголовок, цена, описание, фото, город, дата, телефон продавца",
+        f"- Категория: `{CANON}/c/<категория>` и `{CANON}/c/<категория>/<подкатегория>`; фильтры: "
+        "`?city=Назрань&min=&max=&photo=1&sort=new|cheap|expensive`",
+        f"- Карта сайта со всеми объявлениями: {CANON}/sitemap.xml",
+        "",
+        "## Optional",
+        "",
+        f"- [Поиск по объявлениям]({CANON}/search?q=): например {CANON}/search?q=приора",
+    ]
+    return web.Response(text="\n".join(lines) + "\n", content_type="text/markdown", charset="utf-8",
+                        headers={"Cache-Control": "public, max-age=3600"})
+
+
+# ----------------------------------------------------------------- sitemaps
+SITEMAP_CHUNK = 40000
+_sm_cache: dict[str, tuple[float, bytes]] = {}
+
+
+def _sm_build(name: str) -> bytes | None:
+    now = iso(time.time())
+    if name == "sitemap":
+        n = db.execute("SELECT COUNT(*) FROM ads").fetchone()[0]
+        files = ["sitemap-pages.xml"] + [f"sitemap-ads-{i + 1}.xml" for i in range(max(1, -(-n // SITEMAP_CHUNK)))]
+        body = "".join(f"<sitemap><loc>{CANON}/{f}</loc><lastmod>{now}</lastmod></sitemap>" for f in files)
+        return ('<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                + body + "</sitemapindex>").encode()
+    if name == "sitemap-pages":
+        urls = [("/", "always", "1.0"), ("/cats", "daily", "0.8"), ("/rights", "monthly", "0.2")]
+        for c in META.get("categories", []):
+            if c["count"]:
+                urls.append((f"/c/{c['slug']}", "hourly", "0.9"))
+                urls += [(f"/c/{c['slug']}/{s['slug']}", "hourly", "0.8") for s in c["subs"] if s["count"]]
+        body = "".join(f"<url><loc>{CANON}{u}</loc><lastmod>{now}</lastmod><changefreq>{f}</changefreq>"
+                       f"<priority>{p}</priority></url>" for u, f, p in urls)
+        return ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                + body + "</urlset>").encode()
+    m = re.fullmatch(r"sitemap-ads-(\d+)", name)
+    if m:
+        k = int(m.group(1))
+        rows = db.execute("SELECT id, ts, photos FROM ads ORDER BY id LIMIT ? OFFSET ?",
+                          (SITEMAP_CHUNK, (k - 1) * SITEMAP_CHUNK)).fetchall()
+        if not rows and k > 1:
+            return None
+        out = ['<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
+               'xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">']
+        for r in rows:
+            photos = json.loads(r["photos"] or "[]")
+            im = (f"<image:image><image:loc>{e(CANON + img_url(photos[0][1], 960))}</image:loc></image:image>"
+                  if photos else "")
+            out.append(f"<url><loc>{CANON}/ad/{r['id']}</loc><lastmod>{iso(r['ts'])}</lastmod>{im}</url>")
+        out.append("</urlset>")
+        return "".join(out).encode()
+    return None
+
+
+async def sitemap(request):
+    name = request.match_info["name"]
+    hit = _sm_cache.get(name)
+    if hit and time.time() - hit[0] < 1800:
+        data = hit[1]
+    else:
+        data = await asyncio.get_running_loop().run_in_executor(pool, _sm_build, name)
+        if data is None:
+            raise web.HTTPNotFound()
+        _sm_cache[name] = (time.time(), data)
+    return web.Response(body=data, content_type="application/xml", charset="utf-8",
+                        headers={"Cache-Control": "public, max-age=1800"})
+
+
+async def root_file(request):
+    """favicon, icons, og image, manifest and webmaster verification files from web/."""
+    name = request.match_info["name"]
+    fp = WEB / name
+    if name == "index.html" or not ROOT_FILES.match(name) or not fp.is_file():
+        return await spa(request)
+    return web.FileResponse(fp, headers={"Cache-Control": "public, max-age=86400"})
 
 
 @web.middleware
@@ -679,10 +1316,13 @@ def make_app() -> web.Application:
     app.router.add_get("/api/suggest", api_suggest)
     app.router.add_get("/img/{path:.+}", img_proxy)
     app.router.add_get("/robots.txt", robots)
+    app.router.add_get("/llms.txt", llms_txt)
+    app.router.add_get("/{name:sitemap(?:-pages|-ads-\\d+)?}.xml", sitemap)
     if (WEB / "assets").exists():
         app.router.add_static("/assets", WEB / "assets")
     app.router.add_get("/", spa)
-    app.router.add_get("/{tail:(c|ad|search|fav|cats)(/.*)?}", spa)
+    app.router.add_get("/{name:[^/]+\\.[a-z]+}", root_file)
+    app.router.add_get("/{tail:.*}", spa)
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
     return app

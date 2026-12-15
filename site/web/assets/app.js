@@ -47,7 +47,11 @@ const ago = (ts) => {
 };
 
 const cache = new Map();
+const SSR_TITLE = { url: location.pathname + location.search, title: document.title };
+const setTitle = (t) => { document.title = location.pathname + location.search === SSR_TITLE.url && SSR_TITLE.title ? SSR_TITLE.title : t; };
+const SSR = window.__SSR || {};
 async function api(url, ttl = 30000) {
+  if (SSR[url]) { const d = SSR[url]; delete SSR[url]; cache.set(url, { t: Date.now(), d }); return d; }
   const hit = cache.get(url);
   if (hit && Date.now() - hit.t < ttl) return hit.d;
   const r = await fetch(url);
@@ -240,6 +244,7 @@ async function render(isPush) {
       else if (parts[0] === 'ad' && parts[1]) await pageAd(id, +parts[1]);
       else if (parts[0] === 'fav') await pageFav(id);
       else if (parts[0] === 'cats') await pageCats(id);
+      else if (parts[0] === 'rights') pageRights();
       else page404();
     } catch (err) {
       if (id !== navId) return;
@@ -257,7 +262,7 @@ function emptyHTML(title, text, actions = '', icon = SVG.search) {
   return `<div class="wrap empty"><div class="em">${icon}</div><h3>${title}</h3><p>${text}</p>${actions}</div>`;
 }
 function page404() {
-  document.title = 'Страница не найдена — Berkat New';
+  setTitle('Страница не найдена — Беркат Нью');
   app.innerHTML = emptyHTML('Страница не найдена', 'Возможно, ссылка устарела. Загляните в каталог — там тысячи свежих объявлений.', '<a class="btn btn-p" href="/cats">Открыть каталог</a>');
 }
 
@@ -327,7 +332,7 @@ document.addEventListener('click', (e) => {
 /* ------------------------------------------------------------ home */
 let hero3d = null;
 async function pageHome(id) {
-  document.title = 'Berkat New — доска объявлений Ингушетии';
+  setTitle('Беркат Нью — свежие объявления Ингушетии: авто, работа, недвижимость');
   const meta = await metaReady;
   if (id !== navId) return;
   document.body.classList.add('at-hero');
@@ -337,8 +342,8 @@ async function pageHome(id) {
     <div class="hero-canvas" id="hero3d"></div>
     <div class="hero-in">
       <div class="hero-kicker"><span class="pulse"></span>Обновлено ${esc(ago(meta.updated_at) || 'недавно')}</div>
-      <h1>Всё Ингушетия <em>продаёт здесь</em></h1>
-      <p class="hero-sub">${num(meta.total)} ${plural(meta.total, 'объявление', 'объявления', 'объявлений')} — авто, дома, работа и услуги. Быстрый поиск, удобные фильтры и новые предложения каждые 10 минут.</p>
+      <h1>Свежие объявления <em>Ингушетии</em></h1>
+      <p class="hero-sub">Доска объявлений Ингушетии: ${num(meta.total)} ${plural(meta.total, 'объявление', 'объявления', 'объявлений')} — авто, дома, работа и услуги. Быстрый поиск, удобные фильтры и новые предложения каждые 10 минут.</p>
       <form class="hero-search" id="hero-search" role="search" autocomplete="off">
         ${SVG.search}
         <input type="search" name="q" placeholder="Например: Приора, квартира в Магасе, сварщик…" aria-label="Что ищете?" enterkeyhint="search">
@@ -408,12 +413,15 @@ function mountHero3d() {
   if (!box) return;
   let disposed = false;
   onLeave(() => { disposed = true; hero3d?.dispose(); hero3d = null; });
+  if (isMobile() || navigator.connection?.saveData || (navigator.hardwareConcurrency || 8) <= 4) return; // static gradient instead
   const start = () => import('./hero3d.js' + V).then((m) => {
     if (disposed || !box.isConnected) return;
     hero3d = m.mountHero(box, { dark: document.documentElement.dataset.theme === 'dark', mobile: isMobile(), reduceMotion });
     requestAnimationFrame(() => box.classList.add('on'));
   }).catch((e) => console.warn('3D disabled', e));
-  ('requestIdleCallback' in window) ? requestIdleCallback(start, { timeout: 1200 }) : setTimeout(start, 300);
+  const idle = () => ('requestIdleCallback' in window) ? requestIdleCallback(start, { timeout: 4000 }) : setTimeout(start, 1500);
+  const later = () => setTimeout(idle, 2500);
+  document.readyState === 'complete' ? later() : addEventListener('load', later, { once: true });
 }
 
 /* ------------------------------------------------------------ listing */
@@ -445,8 +453,9 @@ async function pageList(id, { cat, sub }) {
   const c = cat ? meta.categories.find((x) => x.slug === cat) : null;
   if (cat && !c) return page404();
   const subObj = c && sub ? c.subs.find((s) => s.slug === sub) : null;
-  const title = p.q && !c ? `«${p.q}»` : subObj ? subObj.name : c ? c.name : 'Все объявления';
-  document.title = `${title} — Berkat New`;
+  const seo = c && !p.q ? (meta.seo || {})[subObj ? `${c.slug}/${subObj.slug}` : c.slug] : null;
+  const title = p.q && !c ? `«${p.q}»` : seo ? seo : subObj ? `${subObj.name} в Ингушетии` : c ? `${c.name} в Ингушетии` : 'Все объявления';
+  setTitle(`${title} — Беркат Нью`);
 
   app.innerHTML = `
   <div class="wrap page-h">
@@ -585,7 +594,7 @@ async function pageAd(id, adId) {
 
 function renderAd(id, { ad, similar, same_author: same }) {
   cardStore.set(ad.id, { id: ad.id, title: ad.title, price: ad.price, price_raw: ad.price_raw, city: ad.city, ts: ad.ts, photo: ad.photos[0]?.[1], nphotos: ad.nphotos, sub_name: ad.sub_name, pinned: ad.pinned });
-  document.title = `${ad.title} — Berkat New`;
+  setTitle(`${ad.title} — Беркат Нью`);
   const photos = ad.photos.map((p) => p[1]);
   const text = ad.full_text || ad.text || '';
   const tel = ad.phone ? telDigits(ad.phone) : '';
@@ -630,7 +639,7 @@ function renderAd(id, { ad, similar, same_author: same }) {
         <div class="seller"><div class="ava">${esc(author[0].toUpperCase())}</div><div><b>${esc(author)}</b><span>${same.length ? `Ещё ${same.length} ${plural(same.length, 'объявление', 'объявления', 'объявлений')}` : 'Частное лицо'}</span></div></div>
       </div>
       <div class="note">${SVG.info}<span>Не переводите предоплату незнакомым продавцам. Встречайтесь в людных местах и проверяйте товар до оплаты.</span></div>
-      <div class="ad-meta" style="padding:0 6px"><span class="meta-i">${SVG.hash}ID ${ad.id}</span>${ad.expires ? `<span class="meta-i">До ${new Date(ad.expires * 1000).toLocaleDateString('ru-RU')}</span>` : ''}<a class="meta-i" href="${esc(ad.url)}" target="_blank" rel="noopener" style="color:var(--accent)">${SVG.ext}Оригинал на berkat.ru</a></div>
+      <div class="ad-meta" style="padding:0 6px"><span class="meta-i">${SVG.hash}ID ${ad.id}</span>${ad.expires ? `<span class="meta-i">До ${new Date(ad.expires * 1000).toLocaleDateString('ru-RU')}</span>` : ''}<a class="meta-i" href="${esc(ad.url)}" target="_blank" rel="noopener nofollow" style="color:var(--accent)">${SVG.ext}Оригинал на berkat.ru</a><a class="meta-i" href="mailto:tetrixuno@gmail.com?subject=${encodeURIComponent('Жалоба на объявление ID ' + ad.id)}">${SVG.info}Пожаловаться</a></div>
     </aside>
   </div>
   ${same.length ? `<section class="wrap sec"><div class="sec-h"><h2>Другие объявления продавца</h2></div>${railHTML(same, 'r-same')}</section>` : ''}
@@ -687,7 +696,7 @@ function openLightbox(photos, start, title) {
 
 /* ------------------------------------------------------------ favorites */
 async function pageFav(id) {
-  document.title = 'Избранное — Berkat New';
+  setTitle('Избранное — Беркат Нью');
   const ids = Object.keys(favs);
   const head = `<div class="wrap page-h"><div class="crumbs"><a href="/">Главная</a><i>/</i><span>Избранное</span></div><h1>Избранное${ids.length ? ` <small>${ids.length}</small>` : ''}</h1></div>`;
   if (!ids.length) {
@@ -714,7 +723,7 @@ async function pageFav(id) {
 
 /* ------------------------------------------------------------ catalog */
 async function pageCats(id) {
-  document.title = 'Каталог — Berkat New';
+  setTitle('Каталог — Беркат Нью');
   const meta = await metaReady;
   if (id !== navId) return;
   app.innerHTML = `<div class="wrap page-h"><div class="crumbs"><a href="/">Главная</a><i>/</i><span>Каталог</span></div><h1>Каталог <small>${num(meta.total)}</small></h1></div>
@@ -722,6 +731,22 @@ async function pageCats(id) {
     <a class="allcat-h" href="/c/${c.slug}">${ic.svg}<div><b>${esc(c.name)}</b><small>${num(c.count)} ${plural(c.count, 'объявление', 'объявления', 'объявлений')}</small></div></a>
     ${c.subs.length ? `<ul>${c.subs.slice(0, 12).map((s) => `<li><a href="/c/${c.slug}/${s.slug}"><span>${esc(s.name)}</span><small>${num(s.count)}</small></a></li>`).join('')}</ul>` : ''}
   </div>`; }).join('')}</div>`;
+}
+
+function pageRights() {
+  setTitle('Правообладателям и контакты — Беркат Нью');
+  const m = 'tetrixuno@gmail.com';
+  app.innerHTML = `<div class="wrap page-h"><div class="crumbs"><a href="/">Главная</a><i>/</i><span>Правообладателям</span></div><h1>Правообладателям и контакты</h1></div>
+  <div class="wrap prose">
+    <p>Berkat New — информационный агрегатор объявлений Ингушетии. Объявления автоматически собираются из открытых источников (сайт <a href="https://berkat.ru" target="_blank" rel="noopener nofollow">berkat.ru</a>), у каждого объявления есть ссылка на оригинал. Ответственность за содержание объявлений несут их авторы.</p>
+    <h2>Как удалить материал</h2>
+    <p>Если вы правообладатель или автор объявления и считаете, что материал нарушает ваши права, напишите нам на <a href="mailto:${m}"><b>${m}</b></a>. В письме укажите:</p>
+    <ul><li>ссылку на страницу Berkat New (например, <code>${esc(location.origin)}/ad/123456</code>);</li><li>какой материал нарушает права (текст, фотографии, контакты);</li><li>документ или иное подтверждение ваших прав на материал;</li><li>ваши контактные данные для ответа.</li></ul>
+    <p>Мы рассмотрим обращение и удалим материал, если права подтвердятся. Объявления, снятые с публикации на источнике, удаляются с сайта автоматически при следующем обновлении.</p>
+    <h2>Контакты</h2>
+    <p>Электронная почта: <a href="mailto:${m}">${m}</a></p>
+    <p><a class="btn btn-p" href="mailto:${m}?subject=${encodeURIComponent('Обращение правообладателя')}">Написать правообладателю</a></p>
+  </div>`;
 }
 
 /* ------------------------------------------------------------ chrome */
