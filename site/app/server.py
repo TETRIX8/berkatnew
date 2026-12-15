@@ -468,7 +468,7 @@ def query_ads(p) -> dict:
     fq = fts_query(p.get("q", ""))
     frm = "ads a"
     if fq:
-        frm = "ads_fts JOIN ads a ON a.id=ads_fts.rowid"
+        frm = "ads_fts CROSS JOIN ads a ON a.id=ads_fts.rowid"  # CROSS: FTS drives the loop (else 70 s with a cat filter)
         where.append("ads_fts MATCH ?"); args.append(fq)
     sort = p.get("sort") or ("rank" if fq else "new")
     order = "ads_fts.rank" if sort == "rank" and fq else SORTS.get(sort, SORTS["new"])
@@ -787,7 +787,7 @@ def assist_rules(text: str) -> dict:
             if sub:
                 f["sub"] = sub
             if not keep:
-                t_noprice = re.sub(rx, " ", t_noprice)
+                t_noprice = re.sub(r"\w*(?:" + rx + r")\w*", " ", t_noprice)
             break
     if re.search(r"свеж|нов(ые|ое|ых)|сегодня", t):
         f["days"] = "3"
@@ -839,15 +839,15 @@ def _assist_link(f: dict) -> str:
 
 def _assist_search(f: dict) -> tuple[dict, dict]:
     p = {k: v for k, v in f.items() if k in ("q", "cat", "sub", "city", "min", "max", "days")}
-    p["limit"] = 6
+    p["limit"], p["sort"] = 6, "new"
     for drop in ((), ("days",), ("q",), ("city",), ("min", "max")):  # loosen step by step until something is found
         for k in drop:
             p.pop(k, None)
-        if len(p) <= 1:  # nothing left to search by: better say «not found» than show random ads
+        if len(p) <= 2:  # nothing left to search by: better say «not found» than show random ads
             break
         res = query_ads(dict(p))
         if res["items"]:
-            return res, {k: v for k, v in p.items() if k != "limit"}
+            return res, {k: v for k, v in p.items() if k not in ("limit", "sort")}
     return {"items": [], "total": 0}, f
 
 
