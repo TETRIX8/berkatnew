@@ -1,8 +1,9 @@
-name: Hourly Berkat Parse
+name: Berkat Parse (2x daily)
 
 on:
   schedule:
-    - cron: "0 * * * *"
+    # 06:17 и 18:17 МСК (UTC+3)
+    - cron: "17 3,15 * * *"
   workflow_dispatch:
 
 permissions:
