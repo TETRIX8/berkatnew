@@ -18,6 +18,7 @@ import re
 import sqlite3
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -677,6 +678,234 @@ async def img_proxy(request):
     return web.Response(body=data, headers=headers)
 
 
+
+# ------------------------------------------------------------- AI assistant «Ахмед»
+# Free rule-based query understanding (category / city / price / words -> FTS search) with canned FAQ
+# answers, so most messages cost nothing. If data/openrouter.key exists, a light OpenRouter model is
+# asked first to turn free text into the same filters (falls back to the rules on any error).
+OR_KEY_FILE = DATA / "openrouter.key"
+OR_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.0-flash-lite-001")
+
+FAQ = [
+    (r"что (это|за сайт)|кто вы|о сайте|беркат нью\??$|что такое",
+     "Беркат Нью — доска объявлений Ингушетии в новом формате: {total} объявлений, быстрый поиск и фильтры. "
+     "Новые объявления добавляются автоматически каждый день. Регистрация не нужна 🙌"),
+    (r"(как|где).{0,20}(пода|разме|добав|выстав).{0,15}объявл",
+     "Подать объявление можно на berkat.ru — оно само появится и у нас, обычно в течение дня. "
+     "Мы собираем объявления автоматически, поэтому отдельно у нас подавать ничего не нужно."),
+    (r"(как|где).{0,20}(связ|позвон|написа|контакт|номер)",
+     "Откройте объявление — там кнопки «Позвонить» и «WhatsApp» продавца. Звонок в одно касание, без регистрации ☎️"),
+    (r"(удали|убрать|снять).{0,20}(объявл|мо[её])|правообладат",
+     "Если это ваше объявление и его нужно убрать — напишите на {email}, удалим. "
+     "Объявления, снятые на berkat.ru, исчезают у нас автоматически."),
+    (r"избранн|сохрани",
+     "Нажмите ♡ на карточке — объявление попадёт в «Избранное» (внизу экрана). Хранится прямо в браузере, без входа."),
+    (r"(как|часто).{0,15}обновл|свеж(ие|ее)?\s*$",
+     "Новые объявления подтягиваются автоматически каждый день, свежие — сверху. Хотите покажу самые новые? Напишите, что ищете 🙂"),
+    (r"^(салам|ассалам|привет|здравств|добр(ый|ое|ого)|хай|ку\b)",
+     "Ва алейкум ассалам! 🤝 Я Ахмед, помогу найти что нужно. Напишите, например: «Приора до 300 тысяч в Назрани»."),
+    (r"^(спасибо|баркал|благодар|рахмат)",
+     "Баркал и вам! 🙏 Если что-то ещё нужно — я здесь."),
+]
+
+ASSIST_CATS = [  # (regex on the message, cat, sub, keep word in the text search)
+    (r"запчаст|бампер|фар[аы]|двигател|коробк", "avto", "avtozapchasti-i-prinadlezhnosti", True),
+    (r"шин[аы]?\b|резин|диск[иа]?\b", "avto", "shiny-i-diski", True),
+    (r"грузов|камаз|газел|спецтехн|трактор|экскават", "avto", "gruzoviki-avtobusy-spectehnika", True),
+    (r"эвакуатор|грузоперевоз|такси", "avto", "transportnye-uslugi", True),
+    (r"мото|скутер|квадроцикл", "avto", "moto-transport", True),
+    (r"приор|лад[аы]|ваз|весту|веста|гранта|калин|нив[аы]|тойот|камри|мерседес|мерс\b|бмв|bmw|ауди|audi|хендай|хундай|"
+     r"солярис|киа\b|kia|рио\b|лексус|прадо|крузак|фольксваген|поло\b|шкод|опел|рено|нисан|ниссан|митсубиси|хонд|"
+     r"мазд|шевроле|гелик|жигул|семерк|девятк|четырк", "avto", "legkovye-avtomobili", True),
+    (r"машин|авто(мобил)?|тачк|иномарк", "avto", "legkovye-avtomobili", False),
+    (r"квартир|однушк|двушк|трешк|студи", "nedvizhimost", "kvartira", False),
+    (r"\bдом\b|дома\b|домик|коттедж|особняк", "nedvizhimost", "dom", False),
+    (r"участ|земл|\bсоток|сотки", "nedvizhimost", "zemelnyi-uchastok", False),
+    (r"магазин|офис|помещени|склад|коммерч", "nedvizhimost", "kommercheskaja-nedvizhimost", True),
+    (r"недвижим|аренд|сниму|сдам|сдаю", "nedvizhimost", None, False),
+    (r"резюме|ищу работу|ищу подработ", "rabota", "ischu-rabotu", False),
+    (r"ваканси|работ[ауы]|подработ|требует|нуж(ен|на|ны) (сотрудн|работ|продав|водител|повар|швея|охран)", "rabota", "vakansii", False),
+    (r"айфон|iphone|самсунг|samsung|сяоми|xiaomi|редми|redmi|поко|poco|хонор|honor|телефон|смартфон", "telefony", "telefony", True),
+    (r"сим.?карт|номер(а)? с паспорт|красив(ый|ые) номер", "telefony", "sim-nomera-passport", False),
+    (r"ноутбук|ноут\b|макбук|macbook", "kompyuter", "noutbuki", True),
+    (r"компьютер|\bпк\b|видеокарт|процессор|монитор", "kompyuter", None, True),
+    (r"плейстейшн|playstation|ps[45]|xbox|приставк", "kompyuter", "igrovye-pristavki", True),
+    (r"холодильник|стиральн|телевизор|кондиционер|пылесос|микроволн|плит[аы]", "bytovaja-elektronika", None, True),
+    (r"диван|шкаф|кроват|кухн|стол\b|стуль|мебел", "mebel", None, True),
+    (r"коров|бык|теля|телок|овц|баран|ягн|коз[аыу]|лошад|конь|кон[еи]й|скот", "selskoe-hozjaistvo", "zhivotnye", True),
+    (r"куриц|кур[ыа]\b|индюк|утк|гус[ия]|цыпл|птиц", "selskoe-hozjaistvo", "pticy", True),
+    (r"сено|комбикорм|ячмен|корм", "selskoe-hozjaistvo", "korma", True),
+    (r"пчел|мед\b|мёд", "selskoe-hozjaistvo", "pchely", True),
+    (r"бесплатн|даром|отдам|отдаю", "besplatno", None, False),
+    (r"строймат|кирпич|блок[иа]?\b|цемент|песок|арматур|профлист|плитк|ремонт квартир|сантехник|электрик|сварщик|сварк", "stroitelstvo-remont", None, True),
+    (r"одежд|обув|плать|куртк|костюм|кроссовк", "lichnye-veschi", "odezhda", True),
+    (r"репетитор|курсы|юрист|адвокат|фотограф|тамад|праздник|свадьб", "uslugi", None, True),
+]
+STOP = set("хочу купить куплю продам продаю продается найди найти найдите покажи покажите ищу ищем нужна нужен нужно нужны "
+           "мне нам есть ли где какие какой какая можно пожалуйста плиз в во на за до от по с со и или для под не "
+           "недорого дешево дешевле дорого руб рублей рубля р тыс тысяч тысячи т млн миллион миллиона к объявления "
+           "объявление объявлений ингушетии ингушетия ингушетию свежие свежий новые новый б/у бу хороший хорошая "
+           "срочно цена цене ценой подешевле около примерно".split())
+_assist_hits: dict[str, list[float]] = {}
+
+
+def _norm_money(n: str, unit: str | None) -> int | None:
+    try:
+        v = float(n.replace(" ", "").replace(",", "."))
+    except ValueError:
+        return None
+    u = (unit or "").lower()
+    if u.startswith(("млн", "милл", "лям")):
+        v *= 1_000_000
+    elif u.startswith(("тыс", "т", "к", "косар")):
+        v *= 1000
+    elif v < 3000:  # «до 300» about cars/houses almost always means thousands
+        v *= 1000
+    return int(v)
+
+
+def assist_rules(text: str) -> dict:
+    t = text.lower().replace("ё", "е")
+    f: dict = {}
+    num = r"(\d[\d\s]*[.,]?\d*)\s*(млн|миллион\w*|лям\w*|тыс\w*|т\.?|к\b|косар\w*)?"
+    m = re.search(r"(?:до|дешевле|не дороже|максимум|макс|в пределах|за)\s*" + num, t)
+    if m:
+        f["max"] = _norm_money(m.group(1), m.group(2))
+    m = re.search(r"(?:от|дороже|минимум)\s*" + num, t)
+    if m:
+        f["min"] = _norm_money(m.group(1), m.group(2))
+    t_noprice = re.sub(r"(?:до|дешевле|не дороже|максимум|макс|в пределах|за|от|дороже|минимум)\s*" + num, " ", t)
+    for c in META.get("cities", []):
+        stem = c["name"].lower().replace("ё", "е")[:max(4, len(c["name"]) - 2)]
+        if re.search(r"\b" + re.escape(stem), t_noprice):
+            f["city"] = c["name"]
+            t_noprice = re.sub(r"\b" + re.escape(stem) + r"\w*", " ", t_noprice)
+            break
+    for rx, cat, sub, keep in ASSIST_CATS:
+        if re.search(rx, t_noprice):
+            f["cat"] = cat
+            if sub:
+                f["sub"] = sub
+            if not keep:
+                t_noprice = re.sub(rx, " ", t_noprice)
+            break
+    if re.search(r"свеж|нов(ые|ое|ых)|сегодня", t):
+        f["days"] = "3"
+    words = [w for w in re.findall(r"[a-zа-я0-9]+", t_noprice) if w not in STOP and (len(w) > 1 or w.isdigit())]
+    if words:
+        f["q"] = " ".join(words[:5])
+    return f
+
+
+async def assist_llm(text: str) -> dict | None:
+    if not OR_KEY_FILE.is_file():
+        return None
+    cats = "; ".join(f"{c['slug']}: {c['name']} ({', '.join(s['slug'] for s in c['subs'][:12])})"
+                     for c in META.get("categories", []) if c["count"])
+    cities = ", ".join(c["name"] for c in META.get("cities", [])[:25])
+    sys_p = ("Ты переводишь запрос покупателя с доски объявлений Ингушетии в фильтры поиска. Ответь ТОЛЬКО JSON: "
+             '{"q": "2-4 ключевых слова или пусто", "cat": "slug или пусто", "sub": "slug или пусто", '
+             '"city": "город из списка или пусто", "min": число или null, "max": число или null}. '
+             f"Категории: {cats}. Города: {cities}. Цены в рублях («300 тыс» = 300000).")
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post("https://openrouter.ai/api/v1/chat/completions", timeout=aiohttp.ClientTimeout(total=8),
+                              headers={"Authorization": "Bearer " + OR_KEY_FILE.read_text().strip(),
+                                       "HTTP-Referer": CANON, "X-Title": SITE_RU},
+                              json={"model": OR_MODEL, "temperature": 0, "max_tokens": 120,
+                                    "response_format": {"type": "json_object"},
+                                    "messages": [{"role": "system", "content": sys_p},
+                                                 {"role": "user", "content": text[:300]}]}) as r:
+                data = await r.json(content_type=None)
+        raw = data["choices"][0]["message"]["content"]
+        f = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+        out = {k: f[k] for k in ("q", "cat", "sub", "city") if isinstance(f.get(k), str) and f[k].strip()}
+        for k in ("min", "max"):
+            if isinstance(f.get(k), (int, float)) and f[k] > 0:
+                out[k] = int(f[k])
+        if out.get("cat") and not find_cat(out["cat"]):
+            out.pop("cat"); out.pop("sub", None)
+        return out
+    except Exception as exc:
+        print("assistant llm:", repr(exc))
+        return None
+
+
+def _assist_link(f: dict) -> str:
+    base = f"/c/{f['cat']}" + (f"/{f['sub']}" if f.get("sub") else "") if f.get("cat") else "/search"
+    qs = {k: str(f[k]) for k in ("q", "city", "min", "max", "days") if f.get(k)}
+    return base + ("?" + urllib.parse.urlencode(qs) if qs else "")
+
+
+def _assist_search(f: dict) -> tuple[dict, dict]:
+    p = {k: v for k, v in f.items() if k in ("q", "cat", "sub", "city", "min", "max", "days")}
+    p["limit"] = 6
+    for drop in ((), ("days",), ("q",), ("city",), ("min", "max")):  # loosen step by step until something is found
+        for k in drop:
+            p.pop(k, None)
+        if len(p) <= 1:  # nothing left to search by: better say «not found» than show random ads
+            break
+        res = query_ads(dict(p))
+        if res["items"]:
+            return res, {k: v for k, v in p.items() if k != "limit"}
+    return {"items": [], "total": 0}, f
+
+
+def _assist_reply(f: dict, total: int, loosened: bool) -> str:
+    what = []
+    if f.get("sub") or f.get("cat"):
+        c = find_cat(f["cat"]) if f.get("cat") else None
+        s = next((x for x in c["subs"] if x["slug"] == f.get("sub")), None) if c else None
+        what.append((s or c or {}).get("name", "").lower())
+    if f.get("q"):
+        what.append(f"«{f['q']}»")
+    if f.get("city"):
+        what.append(f"· город {f['city']}")
+    if f.get("max"):
+        what.append(f"до {fnum(f['max'])} ₽")
+    if f.get("min"):
+        what.append(f"от {fnum(f['min'])} ₽")
+    desc = " ".join(x for x in what if x)
+    if not total:
+        return "Ва, ничего не нашёл 😔 Попробуйте сказать иначе — например «Приора до 300 тысяч» или «квартира в Магасе»."
+    head = "Точно по запросу не нашлось, но вот похожее" if loosened else "Ва, смотрите что нашёл"
+    return f"{head}{': ' + desc if desc else ''} — {n_ads(total)}. Вот самые свежие 👇"
+
+
+async def api_assistant(request):
+    ip = request.headers.get("X-Forwarded-For", request.remote or "").split(",")[0].strip()
+    now = time.time()
+    hits = [t for t in _assist_hits.get(ip, []) if now - t < 60]
+    if len(hits) >= 20:
+        return json_resp({"reply": "Слишком много вопросов подряд 🙂 Подождите минутку.", "items": []}, 0)
+    _assist_hits[ip] = hits + [now]
+    if len(_assist_hits) > 5000:
+        _assist_hits.clear()
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    text = re.sub(r"\s+", " ", str(body.get("q", ""))).strip()[:300]
+    if not text:
+        return json_resp({"reply": "Напишите, что ищете — например «Камри в Назрани до 2 млн».", "items": []}, 0)
+    if not META:
+        await asyncio.get_running_loop().run_in_executor(pool, refresh_meta)
+    low = text.lower().replace("ё", "е")
+    for rx, ans in FAQ:
+        if re.search(rx, low):
+            return json_resp({"reply": ans.format(total=fnum(META.get("total", 0)), email=CONTACT_EMAIL),
+                              "items": [], "faq": True}, 0)
+    f = assist_rules(text)
+    if not f.get("cat") and len(text.split()) > 2:  # rules unsure -> ask the light model (only if a key is set)
+        llm = await assist_llm(text)
+        if llm:
+            f = llm
+    res, used = await asyncio.get_running_loop().run_in_executor(pool, _assist_search, f)
+    loosened = set(used) != {k for k in f if k in ("q", "cat", "sub", "city", "min", "max", "days")}
+    return json_resp({"reply": _assist_reply(used, res.get("total", 0), loosened), "items": res["items"],
+                      "link": _assist_link(used), "total": res.get("total", 0), "filters": used}, 0)
+
+
 # ------------------------------------------------------------- SPA + SEO
 # Every page is server-rendered for search engines (title/description/canonical/OG/JSON-LD + real HTML
 # content in <main>), and the SPA boots from the same data embedded as window.__SSR (no second request).
@@ -911,7 +1140,7 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
         data = home_data()
         body = (f'<section class="wrap page-h"><h1>Свежие объявления Ингушетии — {SITE_RU}</h1>'
                 f'<p>{n_ads(total)} — транспорт, недвижимость, работа, услуги, телефоны и тысячи товаров. '
-                f'Новые объявления каждые 10 минут.</p></section>'
+                f'Новые объявления каждый день.</p></section>'
                 f'<section class="wrap sec"><div class="sec-h"><h2>Категории</h2></div><div class="cats">'
                 + "".join(f'<a class="cat" href="/c/{c["slug"]}"><div><b>{e(c["name"])}</b><br>'
                           f'<small>{fnum(c["count"])}</small></div></a>' for c in cats)
@@ -928,7 +1157,7 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
         return new_page(
             title=f"{SITE_RU} — свежие объявления Ингушетии: авто, работа, недвижимость",
             desc=(f"{SITE_RU}: {n_ads(total)} Ингушетии — авто с пробегом, работа и вакансии, квартиры, дома и "
-                  f"земельные участки, сельское хозяйство. Свежие объявления каждые 10 минут."),
+                  f"земельные участки, сельское хозяйство. Свежие объявления каждый день."),
             robots=noindex_q or "index, follow, max-image-preview:large", body=body, ld=ld,
             ssr={"/api/home": data})
 
@@ -952,7 +1181,7 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
         return new_page(
             title=f"{seo or name + ' в Ингушетии'} — {n_ads(count)} | {SITE_RU}",
             desc=(f"{seo or name + parent + ' в Ингушетии'}: {n_ads(count)} с фото, ценами и телефонами продавцов. "
-                  f"Свежие объявления каждые 10 минут — {top_cities()}."),
+                  f"Свежие объявления каждый день — {top_cities()}."),
             robots=noindex_q or "index, follow, max-image-preview:large", body=body,
             ld=[bl, item_list(items)] if items else [bl])
 
@@ -1178,7 +1407,7 @@ async def llms_txt(request):
         "",
         f"> {SITE_RU} — доска объявлений Ингушетии: {n_ads(META.get('total', 0))} о продаже авто, квартир, домов и "
         f"земельных участков, работе и вакансиях, услугах, телефонах, сельском хозяйстве и животных. "
-        f"Города: {top_cities(8)}. Новые объявления появляются автоматически каждые 10 минут.",
+        f"Города: {top_cities(8)}. Новые объявления добавляются автоматически каждый день.",
         "",
         "Сайт бесплатный и без регистрации. Объявления собираются из открытых источников; у каждого есть цена, "
         "фото, город, дата и контакты продавца (телефон, WhatsApp). Ответственность за содержание несут авторы.",
@@ -1314,6 +1543,7 @@ def make_app() -> web.Application:
     app.router.add_get("/api/ads", api_ads)
     app.router.add_get("/api/ad/{id:\\d+}", api_ad)
     app.router.add_get("/api/suggest", api_suggest)
+    app.router.add_post("/api/assistant", api_assistant)
     app.router.add_get("/img/{path:.+}", img_proxy)
     app.router.add_get("/robots.txt", robots)
     app.router.add_get("/llms.txt", llms_txt)

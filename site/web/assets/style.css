@@ -557,3 +557,20 @@ body.at-hero .hdr:not(.scrolled) { background: transparent; backdrop-filter: non
 .src-link svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; }
 .src-link:hover { text-decoration: underline; }
 .ftr-src a { color: var(--accent); }
+
+/* ============================================================ помощник Ахмед: кнопка */
+.ah-fab { position: fixed; right: 20px; bottom: 22px; z-index: 120; width: 64px; height: 64px; padding: 2px; border: 0; border-radius: 50%; cursor: pointer;
+  background: linear-gradient(135deg, #ffd36b, var(--accent)); box-shadow: 0 14px 34px -10px rgba(7, 102, 82, .65); transition: transform .25s cubic-bezier(.2,.9,.3,1.4), opacity .2s; }
+.ah-fab img { width: 60px; height: 60px; display: block; border-radius: 50%; }
+.ah-fab::before { content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid var(--accent); opacity: 0; animation: ah-ring 2.6s 3s infinite; }
+@keyframes ah-ring { 0% { opacity: .7; transform: scale(.92); } 70%, 100% { opacity: 0; transform: scale(1.25); } }
+.ah-fab:hover { transform: translateY(-3px) rotate(-4deg); }
+.ah-fab.hide { opacity: 0; transform: scale(.6); pointer-events: none; }
+.ah-tip { position: absolute; right: 74px; bottom: 12px; white-space: nowrap; padding: 9px 14px; border-radius: 16px 16px 4px 16px; background: var(--surface); color: var(--text);
+  font: 700 14px/1.2 var(--font); box-shadow: var(--shadow-l); animation: pop .3s var(--ease); }
+@media (max-width: 720px) {
+  .ah-fab { right: 14px; bottom: calc(78px + env(safe-area-inset-bottom)); width: 58px; height: 58px; }
+  .ah-fab img { width: 54px; height: 54px; }
+  .ah-tip { right: 66px; bottom: 10px; }
+}
+@media (prefers-reduced-motion: reduce) { .ah-fab::before { animation: none; } }

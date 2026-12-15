@@ -343,7 +343,7 @@ async function pageHome(id) {
     <div class="hero-in">
       <div class="hero-kicker"><span class="pulse"></span>Обновлено ${esc(ago(meta.updated_at) || 'недавно')}</div>
       <h1>Свежие объявления <em>Ингушетии</em></h1>
-      <p class="hero-sub">Доска объявлений Ингушетии: ${num(meta.total)} ${plural(meta.total, 'объявление', 'объявления', 'объявлений')} — авто, дома, работа и услуги. Быстрый поиск, удобные фильтры и новые предложения каждые 10 минут.</p>
+      <p class="hero-sub">Доска объявлений Ингушетии: ${num(meta.total)} ${plural(meta.total, 'объявление', 'объявления', 'объявлений')} — авто, дома, работа и услуги. Быстрый поиск, удобные фильтры и новые предложения каждый день.</p>
       <form class="hero-search" id="hero-search" role="search" autocomplete="off">
         ${SVG.search}
         <input type="search" name="q" placeholder="Например: Приора, квартира в Магасе, сварщик…" aria-label="Что ищете?" enterkeyhint="search">
@@ -366,7 +366,7 @@ async function pageHome(id) {
     <section class="wrap sec"><div class="sec-h"><h2>Популярное</h2></div><div class="grid">${skelCards(isMobile() ? 4 : 5)}</div></section>
   </div>
   <section class="wrap features">
-    ${[['bolt', 'Всегда свежее', 'Новые объявления появляются каждые 10 минут — автоматически.'], ['sparkle', 'Красиво и быстро', 'Сжатые фото, мгновенный поиск и удобные фильтры.'], ['shield', 'Без регистрации', 'Сохраняйте понравившееся в избранное прямо в браузере.'], ['phoneIc', 'Звонок в одно касание', 'Телефон и WhatsApp продавца — на странице объявления.']]
+    ${[['bolt', 'Всегда свежее', 'Новые объявления появляются каждый день — автоматически.'], ['sparkle', 'Красиво и быстро', 'Сжатые фото, мгновенный поиск и удобные фильтры.'], ['shield', 'Без регистрации', 'Сохраняйте понравившееся в избранное прямо в браузере.'], ['phoneIc', 'Звонок в одно касание', 'Телефон и WhatsApp продавца — на странице объявления.']]
       .map(([ic, t, p]) => `<div class="feat"><span class="cat-ic"><svg viewBox="0 0 24 24">${SVG[ic]}</svg></span><b>${t}</b><p>${p}</p></div>`).join('')}
   </section>`;
   bindSearch($('#hero-search'));
@@ -773,5 +773,29 @@ addEventListener('scroll', () => {
 }, { passive: true });
 if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 if (!history.state?.k) history.replaceState({ k: 'root' }, '', location.href);
+
+/* ---------- помощник «Ахмед» (модуль грузится по первому нажатию) */
+(function assistantFab() {
+  const fab = document.createElement('button');
+  fab.className = 'ah-fab';
+  fab.type = 'button';
+  fab.setAttribute('aria-label', 'Помощник Ахмед — поможет найти объявление');
+  fab.innerHTML = '<img src="/assets/ahmed.svg" alt="" width="60" height="60" decoding="async"><span class="ah-tip" hidden>Ассалам! Помочь найти? 🙂</span>';
+  document.body.append(fab);
+  const tip = fab.querySelector('.ah-tip');
+  const helpers = { esc, num, img, when, onClose: () => fab.classList.remove('hide') };
+  const openIt = (preset) => {
+    tip.hidden = true;
+    fab.classList.add('hide');
+    try { sessionStorage.setItem('ah_tip', '1'); } catch {}
+    import('./assistant.js' + V).then((m) => m.open(helpers, preset)).catch(() => fab.classList.remove('hide'));
+  };
+  fab.addEventListener('click', () => openIt());
+  window.openAhmed = openIt;
+  let seen = false;
+  try { seen = !!sessionStorage.getItem('ah_tip'); } catch {}
+  if (!seen) setTimeout(() => { if (!fab.classList.contains('hide')) { tip.hidden = false; setTimeout(() => { tip.hidden = true; }, 7000); } }, 6000);
+})();
+
 saveFavs();
 render(false);
