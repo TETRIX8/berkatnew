@@ -8,6 +8,7 @@ on:
   schedule:
     - cron: "17 3,15 * * *"
     - cron: "47 0 * * 0"
+    - cron: "35 */2 * * *"   # каждые 2 часа — только фото (догружает старые объявления)
   workflow_dispatch:
     inputs:
       mode:
@@ -46,7 +47,11 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode }}"
           if [ -z "$MODE" ]; then
-            if [ "${{ github.event.schedule }}" = "47 0 * * 0" ]; then MODE=ids; else MODE=new; fi
+            case "${{ github.event.schedule }}" in
+              "47 0 * * 0") MODE=ids ;;
+              "35 */2 * * *") MODE=photos ;;
+              *) MODE=new ;;
+            esac
           fi
           echo "mode: $MODE"
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
@@ -74,4 +79,6 @@ jobs:
         run: |
           TODO=""
           [ -f photos_todo.json ] && TODO="--todo photos_todo.json"
-          python photos.py --minutes 30 $TODO
+          MIN=30
+          [ "${{ steps.parse.outputs.mode }}" = photos ] && MIN=45
+          python photos.py --minutes $MIN $TODO

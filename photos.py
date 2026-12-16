@@ -157,7 +157,8 @@ def main() -> None:
     ap.add_argument("--new", default="parsed_data/new.json")
     ap.add_argument("--todo", help="JSON from the weekly full pass: [[id, big, thumb], ...]")
     ap.add_argument("--minutes", type=float, default=25)
-    ap.add_argument("--backfill-max", type=int, default=8000, help="old ads per run")
+    ap.add_argument("--backfill-max", type=int, default=12000, help="old ads per run")
+    ap.add_argument("--site", default="https://berkatnew.ru/api/photos-todo", help="queue of ads without photos")
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--delay", type=float, default=0.25)
     ap.add_argument("--work", default="photos_work")
@@ -170,7 +171,19 @@ def main() -> None:
     done = set(st.get("done", []))
     todo = [t for t in st.get("todo", []) if t[0] not in done]
 
-    if a.todo and Path(a.todo).exists():
+    site = None
+    if a.site:  # the site knows exactly which ads still have no photo: use its queue
+        try:
+            import urllib.request
+            req = urllib.request.Request(a.site, headers={"User-Agent": "berkatnew-photos"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                site = json.loads(r.read())
+            print(f"очередь с сайта: {len(site)} объявлений без фото")
+        except Exception as exc:
+            print(f"очередь с сайта недоступна: {exc!r}")
+    if site:
+        todo = [t for t in site if t[0] not in done]
+    elif a.todo and Path(a.todo).exists():
         fresh = json.loads(Path(a.todo).read_text(encoding="utf-8"))
         todo = [t for t in fresh if t[0] not in done]
         live = {t[0] for t in fresh}

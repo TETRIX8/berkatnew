@@ -485,7 +485,7 @@ async def scheduler(app=None):
         try:
             if SOURCE in ("auto", "github"):
                 await crawl_github()
-                if time.time() - (kv_get("photos_checked_at") or 0) > 3000:
+                if time.time() - (kv_get("photos_checked_at") or 0) > 1200:
                     kv_set("photos_checked_at", int(time.time()))
                     try:
                         await import_photos()
@@ -630,6 +630,35 @@ def json_resp(data, max_age=30):
         data, dumps=lambda d: json.dumps(d, ensure_ascii=False, separators=(",", ":")),
         headers={"Cache-Control": f"public, max-age={max_age}", "X-Robots-Tag": "noindex"},
     )
+
+
+_photos_todo = {"at": 0, "data": None}
+
+
+def _build_photos_todo(limit: int = 30000) -> list:
+    """Ads whose first photo is not yet in SRC_DIR (newest first): the queue for photos.py in the Action."""
+    out = []
+    for r in db.execute("SELECT id, photos FROM ads WHERE nphotos>0 ORDER BY ts DESC"):
+        try:
+            th, big = json.loads(r["photos"])[0]
+        except Exception:
+            continue
+        k = hashlib.sha1(big.lstrip("/").encode()).hexdigest()
+        if (SRC_DIR / k[:2] / f"{k}.webp").exists():
+            continue
+        out.append([r["id"], bp.BASE_URL + big, bp.BASE_URL + (th or big)])
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def api_photos_todo(request):
+    if not _photos_todo["data"] or time.time() - _photos_todo["at"] > 600:
+        _photos_todo["data"] = await asyncio.get_running_loop().run_in_executor(pool, _build_photos_todo)
+        _photos_todo["at"] = time.time()
+    resp = web.json_response(_photos_todo["data"], headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
+    resp.enable_compression()
+    return resp
 
 
 async def api_meta(request):
@@ -1709,6 +1738,7 @@ async def on_stop(app):
 def make_app() -> web.Application:
     app = web.Application(middlewares=[errors_mw])
     app.router.add_get("/api/meta", api_meta)
+    app.router.add_get("/api/photos-todo", api_photos_todo)
     app.router.add_get("/api/home", api_home)
     app.router.add_get("/api/ads", api_ads)
     app.router.add_get("/api/ad/{id:\\d+}", api_ad)
