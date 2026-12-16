@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "new — только новые, ids — полная проверка удалённых"
+        description: "new — только новые, ids — полная проверка удалённых, photos — только фото"
         type: choice
-        options: [new, ids]
+        options: [new, ids, photos]
         default: new
 
 permissions:
@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -42,13 +42,18 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Run parser
+        id: parse
         run: |
           MODE="${{ github.event.inputs.mode }}"
           if [ -z "$MODE" ]; then
             if [ "${{ github.event.schedule }}" = "47 0 * * 0" ]; then MODE=ids; else MODE=new; fi
           fi
           echo "mode: $MODE"
-          python berkat_parser_v2.py --mode "$MODE" --concurrency 4
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          [ "$MODE" = photos ] && exit 0
+          TODO=""
+          [ "$MODE" = ids ] && TODO="--photos-todo photos_todo.json"
+          python berkat_parser_v2.py --mode "$MODE" --concurrency 4 $TODO
 
       - name: Commit and push data
         run: |
@@ -59,3 +64,14 @@ jobs:
           git commit -m "Update parsed data"
           for i in 1 2 3; do git pull --rebase -X theirs origin main && git push && exit 0; sleep 10; done
           exit 1
+
+      # Фото: сервер сайта не может брать их с berkat.ru, поэтому их качает Action
+      # и выкладывает пакетами в релиз "photos" (репозиторий не растёт). См. photos.py.
+      - name: Download photos
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TODO=""
+          [ -f photos_todo.json ] && TODO="--todo photos_todo.json"
+          python photos.py --minutes 30 $TODO

@@ -509,11 +509,12 @@ async def export_new(out_dir: Path, concurrency: int) -> None:
     print(f"Готово: {len(records)} новых/обновлённых за {time.time() - started:.0f} c")
 
 
-async def export_ids(out_dir: Path, concurrency: int) -> None:
+async def export_ids(out_dir: Path, concurrency: int, photos_todo: str | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     state = _load_json(out_dir / "state.json", {})
     started = time.time()
     cats = {}
+    firsts: dict[int, list] = {}  # id -> [id, big, thumb] of the first photo, for photos.py
     async with Fetcher(concurrency=concurrency) as fetcher:
         for cat in CATEGORIES:
             ads, ok, total = await crawl_category(fetcher, cat["slug"])
@@ -522,11 +523,17 @@ async def export_ids(out_dir: Path, concurrency: int) -> None:
             if ts:
                 state[cat["slug"]] = max(state.get(cat["slug"], 0), ts)
             cats[cat["slug"]] = {"ids": ids, "pages_ok": ok, "pages": total}
+            for a in ads:
+                if a.get("photos") and a["id"] not in firsts:
+                    th, big = a["photos"][0]
+                    firsts[a["id"]] = [a["id"], urljoin(BASE_URL, big), urljoin(BASE_URL, th or big)]
             print(f"[{cat['name']}] {len(ids)} id, страниц {ok}/{total}")
     if not sum(len(c["ids"]) for c in cats.values()):
         raise SystemExit("Полный проход ничего не нашёл — ids.json не трогаем")
     now = datetime.now(timezone.utc).isoformat()
     _write_json(out_dir / "ids.json", {"updated_at": now, "categories": cats})
+    if photos_todo:  # newest first, so fresh ads get their photo before very old ones
+        _write_json(Path(photos_todo), sorted(firsts.values(), key=lambda t: -t[0]))
     _write_json(out_dir / "state.json", state)
     _write_index(out_dir, ids={"updated_at": now, "count": sum(len(c["ids"]) for c in cats.values())})
     print(f"Готово: {sum(len(c['ids']) for c in cats.values())} живых объявлений за {time.time() - started:.0f} c")
@@ -539,11 +546,12 @@ def main() -> None:
                     help="new: only new ads (twice a day); ids: ids of live ads (weekly); full: old full export")
     ap.add_argument("--pages", type=int, default=None, help="full mode: max list pages per category")
     ap.add_argument("--concurrency", type=int, default=4)
+    ap.add_argument("--photos-todo", default=None, help="ids mode: also write [[id, photo, thumb]] here for photos.py")
     args = ap.parse_args()
     if args.mode == "new":
         asyncio.run(export_new(Path(args.out), args.concurrency))
     elif args.mode == "ids":
-        asyncio.run(export_ids(Path(args.out), args.concurrency))
+        asyncio.run(export_ids(Path(args.out), args.concurrency, args.photos_todo))
     else:
         asyncio.run(export(Path(args.out), args.pages, args.concurrency))
 

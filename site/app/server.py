@@ -33,6 +33,10 @@ WEB = Path(os.environ.get("WEB_DIR", "/web"))
 DB_PATH = DATA / "berkat.db"
 IMG_DIR = DATA / "img"
 IMG_CACHE_MAX = int(os.environ.get("IMG_CACHE_MB", "2500")) * 1024 * 1024
+# 640px originals downloaded by the GitHub Action (photos.py), named sha1("upload/...").webp
+SRC_DIR = DATA / "src"
+SRC_MAX = int(os.environ.get("PHOTO_SRC_MB", "7000")) * 1024 * 1024
+GH_PHOTOS = os.environ.get("GH_PHOTOS", "https://api.github.com/repos/TETRIX8/berkatnew/releases/tags/photos")
 QUICK_EVERY = int(os.environ.get("QUICK_EVERY", "600"))
 QUICK_PAGES = int(os.environ.get("QUICK_PAGES", "3"))
 FULL_EVERY = int(os.environ.get("FULL_EVERY", str(6 * 3600)))
@@ -117,6 +121,7 @@ class _ThreadDB:
 
 DATA.mkdir(parents=True, exist_ok=True)
 IMG_DIR.mkdir(parents=True, exist_ok=True)
+SRC_DIR.mkdir(parents=True, exist_ok=True)
 db = _ThreadDB()
 db.executescript(SCHEMA)
 db_lock = asyncio.Lock()
@@ -392,12 +397,100 @@ async def _github_v4(idx: dict, get) -> bool:
     return did
 
 
+async def import_photos() -> int:
+    """Fetch new photo batches from the GitHub release "photos" (made by photos.py in the Action)."""
+    seen = set(kv_get("photo_batches") or [])
+    async with aiohttp.ClientSession(headers={"User-Agent": "berkatnew-importer",
+                                              "Accept": "application/vnd.github+json"}) as s:
+        async with s.get(GH_PHOTOS, timeout=aiohttp.ClientTimeout(total=30)) as r:
+            if r.status != 200:
+                print(f"[photos] release: HTTP {r.status}")
+                return 0
+            rel = await r.json()
+        assets = [a for a in rel.get("assets", []) if a["name"].startswith("batch-") and a["name"] not in seen]
+        total = 0
+        for a in sorted(assets, key=lambda a: a["name"]):
+            tmp = DATA / f"{a['name']}.part"
+            try:
+                async with s.get(a["browser_download_url"], timeout=aiohttp.ClientTimeout(total=900)) as r:
+                    if r.status != 200:
+                        print(f"[photos] {a['name']}: HTTP {r.status}")
+                        continue
+                    with open(tmp, "wb") as f:
+                        async for chunk in r.content.iter_chunked(1 << 16):
+                            f.write(chunk)
+                n = await asyncio.get_running_loop().run_in_executor(pool, _unpack_photos, tmp)
+                total += n
+                seen.add(a["name"])
+                kv_set("photo_batches", sorted(seen)[-200:])
+                print(f"[photos] {a['name']}: {n} фото")
+            except Exception as exc:
+                print(f"[photos] {a['name']}: {exc!r}")
+            finally:
+                tmp.unlink(missing_ok=True)
+    if total:
+        await asyncio.get_running_loop().run_in_executor(pool, _clean_src)
+    return total
+
+
+def _unpack_photos(tar_path: Path) -> int:
+    import tarfile
+    n = 0
+    with tarfile.open(tar_path) as tar:
+        aliases = {}
+        for m in tar:
+            if not m.isfile():
+                continue
+            if m.name == "aliases.json":
+                aliases = json.loads(tar.extractfile(m).read())
+                continue
+            k = m.name[:-5]
+            if not re.fullmatch(r"[0-9a-f]{40}", k) or not m.name.endswith(".webp") or m.size > 3_000_000:
+                continue
+            dst = SRC_DIR / k[:2] / f"{k}.webp"
+            dst.parent.mkdir(exist_ok=True)
+            tmp = dst.with_suffix(".tmp")
+            tmp.write_bytes(tar.extractfile(m).read())
+            tmp.replace(dst)
+            n += 1
+        for tk, k in aliases.items():  # thumbnail path -> same picture (hard link, no extra space)
+            if not (re.fullmatch(r"[0-9a-f]{40}", tk) and re.fullmatch(r"[0-9a-f]{40}", k)):
+                continue
+            src, dst = SRC_DIR / k[:2] / f"{k}.webp", SRC_DIR / tk[:2] / f"{tk}.webp"
+            if src.exists() and not dst.exists():
+                dst.parent.mkdir(exist_ok=True)
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    pass
+    return n
+
+
+def _clean_src():
+    files = [(p.stat().st_mtime, p.stat().st_size, p) for p in SRC_DIR.rglob("*.webp")]
+    size = sum(f[1] for f in files)
+    if size <= SRC_MAX:
+        return
+    files.sort()
+    for _, sz, p in files:
+        p.unlink(missing_ok=True)
+        size -= sz
+        if size < SRC_MAX * 0.9:
+            break
+
+
 async def scheduler(app=None):
     await asyncio.sleep(2)
     while True:
         try:
             if SOURCE in ("auto", "github"):
                 await crawl_github()
+                if time.time() - (kv_get("photos_checked_at") or 0) > 3000:
+                    kv_set("photos_checked_at", int(time.time()))
+                    try:
+                        await import_photos()
+                    except Exception as exc:
+                        print("[photos]", exc)
             if SOURCE == "direct" or (SOURCE == "auto" and await source_alive()):
                 last_full = kv_get("last_full_at") or 0
                 await crawl(full=time.time() - last_full > FULL_EVERY)
@@ -676,6 +769,25 @@ def _resize(raw: bytes, w: int) -> bytes:
     return out.getvalue()
 
 
+NOIMG_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" preserveAspectRatio="xMidYMid slice">'
+    '<style>.b{fill:url(#g)}.i{fill:none;stroke:#7d8494;stroke-width:6;stroke-linecap:round;stroke-linejoin:round;opacity:.55}'
+    '.t{font:600 17px Manrope,system-ui,sans-serif;fill:#7d8494;opacity:.8}'
+    '@media(prefers-color-scheme:dark){.s1{stop-color:#131a26}.s2{stop-color:#0f1520}}</style>'
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop class="s1" offset="0" stop-color="#f8f6f2"/>'
+    '<stop class="s2" offset="1" stop-color="#ece8df"/></linearGradient></defs>'
+    '<rect class="b" width="400" height="300"/>'
+    '<g class="i" transform="translate(170 104)"><rect x="0" y="10" width="60" height="44" rx="9"/>'
+    '<path d="M18 10l6-9h12l6 9"/><circle cx="30" cy="32" r="11"/></g>'
+    '<text class="t" x="200" y="196" text-anchor="middle">Фото скоро появится</text></svg>'
+).encode()
+
+
+def noimg_resp():
+    return web.Response(body=NOIMG_SVG, headers={"Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=300",
+                                                 "X-Robots-Tag": "noindex"})
+
+
 async def img_proxy(request):
     path = request.match_info["path"]
     w = _int(request.query.get("w"), 640)
@@ -687,9 +799,21 @@ async def img_proxy(request):
     headers = {"Cache-Control": "public, max-age=2592000, immutable", "Content-Type": "image/webp"}
     if fp.exists():
         return web.FileResponse(fp, headers=headers)
+    sk = hashlib.sha1(path.encode()).hexdigest()
+    src = SRC_DIR / sk[:2] / f"{sk}.webp"
+    if src.exists():
+        try:
+            data = await asyncio.get_running_loop().run_in_executor(pool, _resize, src.read_bytes(), w)
+            fp.parent.mkdir(exist_ok=True)
+            tmp = fp.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_bytes(data)
+            tmp.replace(fp)
+            return web.Response(body=data, headers=headers)
+        except Exception as exc:
+            print("src photo:", path, exc)
     original = f"{bp.BASE_URL}/{path}"
     if source_down():
-        raise web.HTTPFound(original, headers={"Cache-Control": "public, max-age=600"})
+        return noimg_resp()
     fut = img_inflight.get(key)
     if fut is None:
         fut = asyncio.get_running_loop().create_future()
@@ -698,6 +822,8 @@ async def img_proxy(request):
             async with img_sem:
                 async with http.get(original, timeout=aiohttp.ClientTimeout(total=15, sock_connect=5)) as r:
                     if r.status != 200:
+                        if r.status in (403, 429, 503):  # source blocks us: stop hammering it for a while
+                            mark_source_down()
                         raise web.HTTPNotFound()
                     raw = await r.read()
             data = await asyncio.get_running_loop().run_in_executor(pool, _resize, raw, w)
@@ -711,15 +837,14 @@ async def img_proxy(request):
             fut.exception()  # mark retrieved
             if isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError)):
                 mark_source_down()
-                raise web.HTTPFound(original, headers={"Cache-Control": "public, max-age=600"})
-            raise web.HTTPNotFound() if not isinstance(exc, web.HTTPException) else exc
+            return noimg_resp()
         finally:
             img_inflight.pop(key, None)
     else:
         try:
             data = await fut
         except Exception:
-            raise web.HTTPNotFound()
+            return noimg_resp()
     return web.Response(body=data, headers=headers)
 
 
