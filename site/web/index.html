@@ -91,6 +91,22 @@
     document.head.appendChild(analytics);
   }
 </script>
+<script>
+  // The SPA replaces the initial list. Keep its server links after hydration.
+  (() => {
+    const nav = document.getElementById('catalog-pages');
+    if (!nav) return;
+    const start = location.href;
+    document.addEventListener('DOMContentLoaded', () => {
+      if (location.href !== start || nav.isConnected) return;
+      const title = document.querySelector('#app .page-h h1');
+      if (!title) return;
+      const page = nav.querySelector('[aria-current]').textContent;
+      if (page !== '1') title.append(' — страница ' + page);
+      title.closest('.page-h').after(nav);
+    }, { once: true });
+  })();
+</script>
 <script type="module" src="/assets/app.js?v=__V__"></script>
 </body>
 </html>

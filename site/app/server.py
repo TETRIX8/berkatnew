@@ -67,6 +67,8 @@ CREATE INDEX IF NOT EXISTS ix_cat_ts ON ads(cat, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_cat_sub_ts ON ads(cat, sub, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_city ON ads(city);
 CREATE INDEX IF NOT EXISTS ix_city_ts ON ads(city, ts DESC);
+CREATE INDEX IF NOT EXISTS ix_city_cat_ts ON ads(city, cat, ts DESC);
+CREATE INDEX IF NOT EXISTS ix_city_cat_sub_ts ON ads(city, cat, sub, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_price ON ads(price);
 CREATE INDEX IF NOT EXISTS ix_views ON ads(views DESC);
 CREATE INDEX IF NOT EXISTS ix_phone ON ads(phone);
@@ -616,9 +618,10 @@ def query_ads(p, *, count_total=True) -> dict:
     order = "ads_fts.rank" if sort == "rank" and fq else SORTS.get(sort, SORTS["new"])
     if sort == "new" and not fq and not p.get("ids"):
         order = "a.ts DESC"
-        if p.get("city") and not cat and not sub:
+        if p.get("city"):
             # Without statistics SQLite may prefer ix_city + a temp sort for id > 0.
-            frm = "ads a INDEXED BY ix_city_ts"
+            index = "ix_city_cat_sub_ts" if cat and sub else "ix_city_cat_ts" if cat else "ix_city_ts"
+            frm = f"ads a INDEXED BY {index}"
     limit = _int(p.get("limit"), 24, 1, 60)
     page = _int(p.get("page"), 1, 1, 2000)
     w = (" WHERE " + " AND ".join(where)) if where else ""
@@ -1333,6 +1336,26 @@ def rights_body() -> str:
 </div>"""
 
 
+def catalog_nav(path, current, total):
+    """Expose the main category sequence, without multiplying filter and city combinations."""
+    last = min(2000, (total + 23) // 24)
+    if last < 2:
+        return ""
+    # Short jumps keep deeper results reachable without walking thousands of pages.
+    pages = {1, current, last}
+    for step in (1, 10, 100):
+        pages.update((current - step, current + step))
+    links = []
+    for number in sorted(p for p in pages if 1 <= p <= last):
+        if number == current:
+            links.append(f'<span class="chip on" aria-current="page">{number}</span>')
+        else:
+            url = path if number == 1 else f"{path}?page={number}"
+            links.append(f'<a class="chip" href="{e(url)}" target="_self" aria-label="Страница {number}">{number}</a>')
+    return ('<nav class="wrap subs" id="catalog-pages" aria-label="Страницы объявлений">'
+            + "".join(links) + "</nav>")
+
+
 def build_page(path: str, query: dict, row=None, gone=False) -> dict:
     total = META.get("total", 0)
     noindex_q = "noindex, follow" if query else None
@@ -1515,9 +1538,28 @@ async def spa(request):
         # SSR reads the same local snapshot for every visitor. The API refreshes details.
         gone = bool(row and row["expires"] and 0 < row["expires"] <= time.time())
     query = {k: v for k, v in request.query.items() if v}
+    catalog = re.fullmatch(r"/c/[^/]+", path)
+    plain_list = catalog and not (set(request.query) - {"page"})
+    number = 1
+    if plain_list and "page" in request.query:
+        raw = request.query["page"]
+        if len(request.query.getall("page")) != 1 or not re.fullmatch(r"[1-9][0-9]{0,3}", raw) or int(raw) > 2000:
+            raise web.HTTPNotFound(headers={"X-Robots-Tag": "noindex"})
+        number = int(raw)
+        if number == 1:
+            raise web.HTTPMovedPermanently(request.rel_url.with_query(None))
     pg = await asyncio.get_running_loop().run_in_executor(pool, build_page, path, query, row, gone)
 
     canonical = CANON + path
+    if plain_list and pg["status"] == 200:
+        cat = find_cat(path.split("/")[-1])
+        pg["body"] += catalog_nav(path, number, cat["count"])
+        if number > 1:
+            canonical += f"?page={number}"
+            pg["robots"] = "index, follow, max-image-preview:large"
+            pg["title"] = f'{cat["name"]} в Ингушетии — страница {number} | {SITE_RU}'
+            pg["desc"] = f'{cat["name"]}, страница {number}. ' + pg["desc"]
+            pg["body"] = pg["body"].replace("</h1>", f" — страница {number}</h1>", 1)
     image = CANON + pg["image"] if pg["image"] else CANON + "/og.png"
     head = [
         f"<title>{e(pg['title'])}</title>",
@@ -1584,7 +1626,7 @@ async def robots(request):
     if request.host.split(":")[0] != CANON_HOST:
         return web.Response(text="User-agent: *\nDisallow: /\n", content_type="text/plain")
     rules = "Disallow: /fav\nDisallow: /search\nAllow: /\n"
-    clean = ("Clean-param: city&min&max&days&photo&sort&page&q /c/\n"
+    clean = ("Clean-param: city&min&max&days&photo&sort&q /c/\n"
              "Clean-param: utm_source&utm_medium&utm_campaign&utm_content&utm_term&yclid&gclid&fbclid&from /\n")
     out = [
         "# Беркат Нью — свежие объявления Ингушетии. Краткое описание сайта для ИИ: /llms.txt\n",

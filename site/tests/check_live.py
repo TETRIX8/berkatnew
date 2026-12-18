@@ -45,7 +45,11 @@ async def run():
                   if re.fullmatch(r"/ad/[0-9]+", a.attributes["href"]))
         for path in ["/c/avto", "/g/nazran", ad]:
             await page(path)
+        second = await page("/c/avto?page=2")
+        assert second.css_first('#catalog-pages a[href="/c/avto"]')
+        assert second.css_first('#catalog-pages a[href="/c/avto?page=3"]')
         await page("/c/avto?min=5000", indexed=False)
+        await page("/c/avto?min=5000&page=2", indexed=False)
         await page("/ad/999999999999", (404, 410), False)
         await fetch("/c/avto/", (301, 308))
 

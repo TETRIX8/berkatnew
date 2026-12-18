@@ -61,7 +61,7 @@ async def run():
         assert "Описание" in await get("/ad/1", agent="YandexBot")
         await get("/", host="preview.invalid")
         await get("/ad/01", 301)
-        for path in ["/c/avto?min=999999", "/c/avto?page=2", "/ad/1?q=x", "/search?q=test"]:
+        for path in ["/c/avto?min=999999", "/c/avto?page=2&sort=price", "/ad/1?q=x", "/search?q=test"]:
             raw = await get(path)
             assert 'content="noindex, follow"' in raw
             if "min=" in path:
@@ -73,6 +73,14 @@ async def run():
             assert "noindex" in raw and 'rel="canonical"' not in raw
         first = LexborHTMLParser(await get("/c/avto"))
         second = LexborHTMLParser(await get("/c/avto?page=2"))
+        assert first.css_first('#catalog-pages a[href="/c/avto?page=2"]')
+        assert second.css_first('#catalog-pages a[href="/c/avto"]')
+        assert second.css_first("link[rel=canonical]").attributes["href"] == s.CANON + "/c/avto?page=2"
+        assert second.css_first("meta[name=robots]").attributes["content"].startswith("index")
+        assert "страница 2" in second.css_first("h1").text()
+        await get("/c/avto?page=1", 301)
+        for part in ["0", "0002", "6", "2001", "2&page=3"]:
+            await get("/c/avto?page=" + part, 404)
         def links(doc):
             return {a.attributes["href"] for a in doc.css("main .card a")}
         assert len(links(second)) == 24 and links(first).isdisjoint(links(second))
