@@ -585,7 +585,7 @@ def _int(v, default=None, lo=None, hi=None):
     return x
 
 
-def query_ads(p) -> dict:
+def query_ads(p, *, count_total=True) -> dict:
     where, args = [ACTIVE_AD], []
     cat, sub = p.get("cat"), p.get("sub")
     if cat:
@@ -621,6 +621,9 @@ def query_ads(p) -> dict:
     cols = ",".join(f"a.{c}" for c in CARD_COLS.split(","))
     rows = db.execute(f"SELECT {cols} FROM {frm}{w} ORDER BY {order} LIMIT ? OFFSET ?",
                       (*args, limit, (page - 1) * limit)).fetchall()
+    if not count_total:
+        # SSR and home rails consume only the items. Avoid scanning every match.
+        return {"items": [card(r) for r in rows]}
     if page == 1 and len(rows) < limit:
         total = len(rows)
     else:
@@ -1265,12 +1268,12 @@ def meta_payload() -> dict:
 
 def home_data() -> dict:
     if not _home["d"] or time.time() - _home["t"] > 120:
-        latest = query_ads({"limit": 24, "photo": "1"})["items"]
+        latest = query_ads({"limit": 24, "photo": "1"}, count_total=False)["items"]
         popular = [card(r) for r in db.execute(
             f"SELECT {CARD_COLS} FROM ads a WHERE {ACTIVE_AD} AND ts>=? AND nphotos>0 AND pinned=0 ORDER BY views DESC LIMIT 16",
             (int(time.time()) - 3 * 86400,))]
-        cars = query_ads({"cat": "avto", "sub": "legkovye-avtomobili", "photo": "1", "limit": 12})["items"]
-        realty = query_ads({"cat": "nedvizhimost", "photo": "1", "limit": 12})["items"]
+        cars = query_ads({"cat": "avto", "sub": "legkovye-avtomobili", "photo": "1", "limit": 12}, count_total=False)["items"]
+        realty = query_ads({"cat": "nedvizhimost", "photo": "1", "limit": 12}, count_total=False)["items"]
         _home["d"], _home["t"] = {"latest": latest, "popular": popular, "cars": cars, "realty": realty}, time.time()
     return _home["d"]
 
@@ -1367,7 +1370,7 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
         if not count:
             return page_404()
         filters = {k: query[k] for k in ("city", "min", "max", "photo", "days", "sort", "q", "page") if k in query}
-        items = query_ads({**filters, "cat": c["slug"], "sub": sub, "limit": 24})["items"]
+        items = query_ads({**filters, "cat": c["slug"], "sub": sub, "limit": 24}, count_total=False)["items"]
         if not items and (not filters or set(filters) == {"page"}):
             return page_404()
         seo = CAT_SEO.get(f"{c['slug']}/{sub}" if s else c["slug"])
