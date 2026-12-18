@@ -66,6 +66,7 @@ CREATE INDEX IF NOT EXISTS ix_ts ON ads(ts DESC);
 CREATE INDEX IF NOT EXISTS ix_cat_ts ON ads(cat, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_cat_sub_ts ON ads(cat, sub, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_city ON ads(city);
+CREATE INDEX IF NOT EXISTS ix_city_ts ON ads(city, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_price ON ads(price);
 CREATE INDEX IF NOT EXISTS ix_views ON ads(views DESC);
 CREATE INDEX IF NOT EXISTS ix_phone ON ads(phone);
@@ -615,6 +616,9 @@ def query_ads(p, *, count_total=True) -> dict:
     order = "ads_fts.rank" if sort == "rank" and fq else SORTS.get(sort, SORTS["new"])
     if sort == "new" and not fq and not p.get("ids"):
         order = "a.ts DESC"
+        if p.get("city") and not cat and not sub:
+            # Without statistics SQLite may prefer ix_city + a temp sort for id > 0.
+            frm = "ads a INDEXED BY ix_city_ts"
     limit = _int(p.get("limit"), 24, 1, 60)
     page = _int(p.get("page"), 1, 1, 2000)
     w = (" WHERE " + " AND ".join(where)) if where else ""

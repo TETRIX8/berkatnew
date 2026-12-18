@@ -76,6 +76,15 @@ async def run():
         def links(doc):
             return {a.attributes["href"] for a in doc.css("main .card a")}
         assert len(links(second)) == 24 and links(first).isdisjoint(links(second))
+        # Exercise the actual city query and inspect its ordering plan.
+        statements = []
+        s.db.execute("SELECT 1").connection.set_trace_callback(statements.append)
+        city = s.query_ads({"city": "Назрань"}, count_total=False)
+        s.db.execute("SELECT 1").connection.set_trace_callback(None)
+        assert len(city["items"]) == 24
+        sql = next(q for q in statements if "ORDER BY a.ts DESC" in q)
+        plan = " ".join(row[-1] for row in s.db.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "ix_city_ts" in plan and "TEMP B-TREE" not in plan, plan
         assert s.query_ads({"q": "автомобиль"})["total"] == 103
         for path in ["/sitemap.xml", "/sitemap-pages.xml", "/sitemap-ads-1.xml"]:
             xml = ET.fromstring(await get(path))
