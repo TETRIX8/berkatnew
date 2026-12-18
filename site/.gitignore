@@ -5,4 +5,5 @@ __pycache__/
 market-openrouter.key
 market.sqlite*
 market-panel.json
+market-wordstat.json
 market-metrics.sqlite*

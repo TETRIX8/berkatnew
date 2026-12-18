@@ -17,6 +17,12 @@ TOPICS = {
               "title": "Сколько стоят квартиры в Назрани",
               "cat": "nedvizhimost", "sub": "kvartira",
               "bounds": [1000000, 2500000, 3500000, 4500000, 5500000, 7000000, 50000000]},
+    "houses": {"name":"Дома", "area":"Назрань", "title":"Сколько стоит дом в Назрани",
+               "cat":"nedvizhimost","sub":"dom",
+               "bounds":[1000000,3000000,5000000,7000000,10000000,15000000,80000000]},
+    "land": {"name":"Участки", "area":"Назрань","title":"Сколько стоит участок в Назрани",
+             "cat":"nedvizhimost","sub":"zemelnyi-uchastok",
+             "bounds":[100000,500000,1000000,2000000,3000000,5000000,50000000]},
 }
 EXCLUDE = re.compile(r"\b(?:куплю|сниму|ищу|сдам|сда[её]тся|сдаю|аренд\w*|прокат|посуточно|выкуплю|взнос|ежемесячно|за\s+метр|за\s+кв|в\s+месяц)\b|/\s*м[²2]|[$€]", re.I)
 
@@ -37,6 +43,8 @@ def collect(db, now=None):
             (spec["cat"], spec["sub"], start, now, edges[0], edges[-1], now))
         for city, price, raw, title, body in rows:
             if city not in (CITIES if slug == "cars" else CITIES[:1]):
+                continue
+            if slug in ("land","houses") and re.search(r"за\s+сот|/\s*сот|помесячно|суточно|первоначальн",title+" "+body,re.I):
                 continue
             if not isinstance(price, int) or not re.fullmatch(r"[\d\s.,]+(?:руб(?:лей|ля)?\.?|₽)", (raw or "").strip(), re.I):
                 continue

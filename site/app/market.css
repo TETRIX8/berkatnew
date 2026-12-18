@@ -17,7 +17,9 @@ h1,h2,h3,p{margin:0}
 h1{font-size:clamp(34px,3.8vw,48px);line-height:1.13;letter-spacing:-.047em;margin-top:8px;font-weight:800}
 .over{font-size:12px;letter-spacing:.1em;text-transform:uppercase;font-weight:800}
 .date{font-size:14px;color:#516760;white-space:nowrap;margin-bottom:5px}
-nav{display:inline-flex;background:#e6ebe4;border-radius:14px;padding:4px;gap:3px;margin-bottom:18px}
+nav{display:inline-flex;flex-wrap:wrap;background:#e6ebe4;border-radius:14px;padding:4px;gap:3px;margin-bottom:18px}
+.related{display:flex;flex-wrap:wrap;gap:14px;margin:20px 0}.related a{color:#086a55;font-weight:700;font-size:14px}
+@media(max-width:700px){nav a{min-width:45%}}
 nav a{font-size:15px;border-radius:11px;padding:9px 22px;font-weight:700;color:#50645f}
 nav a:hover,nav a[aria-current],nav a:only-child{color:#066951;background:#fff;box-shadow:0 2px 6px #18352712}
 .hero{position:relative;overflow:hidden;border-radius:25px;background:#064b42;color:#fff;isolation:isolate}

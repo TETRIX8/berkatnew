@@ -43,6 +43,8 @@ async def run():
         assert market.reports(folder)
         assert 'value="edit_ai"' in await page()
         note="Сопоставляйте цены автомобилей с похожим пробегом и обязательно проверяйте состояние кузова."
+        note="\n\n".join((note,"Уточните причину низкой цены и проверьте, потребуются ли расходы на ремонт кузова автомобиля.",
+                      "До осмотра попросите продавца подробно рассказать об истории обслуживания автомобиля."))
         def fake(path,*args):
             if path=="models":
                 return {"data":[{"id":market.MODEL,"pricing":{"prompt":"0","completion":"0"}}]}
@@ -52,7 +54,8 @@ async def run():
         assert "Проверьте" in market.generate(db,key,"test",fake,editorial=True)
         assert "не готова" in market.generate(db,key,"test",fake,editorial=True)
         db.close()
-        assert note in await page(path+"?preview="+key)
+        preview=await page(path+"?preview="+key)
+        assert all(p in preview for p in note.split("\n\n"))
         assert not market.reports(folder)["cars"]["note"]
         item=re.search('name="item" value="([^"]+:\\w+)"',await page())[1]
         await post("accept_note",csrf=csrf,item=item)

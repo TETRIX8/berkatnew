@@ -13,6 +13,7 @@ import time
 
 from aiohttp import web
 import market
+import market_daily
 import market_web
 import market_metrics as metrics
 
@@ -96,9 +97,13 @@ def dashboard(folder,path,session,days):
     notice=f'<p class="notice">{escape(msg)}</p>' if msg else ""
     key="Ключ задан" if market.secret(folder) else "Нет ключа · доступен шаблон"
     with closing(market.connect(folder)) as db:
+        market_daily.setup(db)
+        trends=db.execute("SELECT * FROM demand WHERE stamp>=? ORDER BY n DESC",(int(time.time())-30*86400,)).fetchall()
         rows=db.execute("SELECT * FROM reports ORDER BY stamp DESC LIMIT 100").fetchall()
         history=db.execute("SELECT stamp,action,result FROM journal ORDER BY rowid DESC LIMIT 20").fetchall()
     cards=""
+    demand="".join(f'<p>{escape(r["phrase"])} · <b>{r["n"]}</b> <small>{r["source"]} · {clock(r["stamp"])[:10]}</small></p>' for r in trends)
+    today=datetime.now(market.MSK).date().isoformat()
     for row in rows:
         d=json.loads(row["facts"])
         if not market.valid(d):
@@ -128,15 +133,33 @@ def dashboard(folder,path,session,days):
             actions+=form("withdraw","Снять с публикации",row,True)
         if row["stamp"]<time.time()-market.MAX_AGE:
             label+=" · срез устарел"
+        editor=""
+        if status=="draft":
+            editor=f"""<details><summary>Редактировать статью</summary>
+            <form method="post"><input type="hidden" name="csrf" value="{session['csrf']}">
+            <input type="hidden" name="item" value="{row['id']}:{market.revision(row)}">
+            <p>Разделите три абзаца пустыми строками. Числа вставит сайт.</p>
+            <textarea name="sheet" rows="12" style="width:100%;font:inherit" maxlength="2000">{escape(row['note'])}</textarea>
+            <button name="action" value="edit">Сохранить без публикации</button></form></details>"""
         cards+=f"""<article><small>{label} · {clock(d['end'])} МСК</small><h2>{name}</h2>
         <p>Медиана предложений · <b>{market_web.num(d['median'])} ₽</b> · {d['n']} объявлений</p>
-        <p>{escape(row['pending'] or row['note']) or 'Текст по шаблону'}</p><div class="row">{actions}</div></article>"""
+        <p style="white-space:pre-line">{escape(row['pending'] or row['note']) or 'Текст по шаблону'}</p><div class="row">{actions}</div>{editor}</article>"""
     logs="".join(f'<p><small>{clock(ts)} · {escape(a)}</small><br>{escape(t)}</p>' for ts,a,t in history)
     return f"""<header><div><small>BERKAT NEW / РЕДАКЦИЯ</small><h1>Обзор сайта</h1></div>{form('logout','Выйти')}</header>
     {notice}<nav>{links}</nav><div class="grid">{table("Просмотры",pages,daily,0)}{table("Входы на сайт",sources,daily,1)}{table("Из цен в каталог",clicks,daily,2)}</div>
     <section>Считаем просмотры разделов и клики, без идентификации людей. Входы исключают внутренние переходы.
     Данные с запуска счётчика, обновление до 10 секунд, время московское.
     <details><summary>Данные по дням</summary><table><tr><th>Дата</th><th>Просмотры</th><th>Входы</th><th>Клики</th></tr>{history_rows}</table></details></section>
+    <section><h2>Темы из Яндекс Вордстата</h2>
+    <p>Показываем самую частую подходящую фразу по каждой теме за последние 30 дней. Частотности разных фраз не складываются.</p>
+    {demand or '<p>Нет свежей выгрузки. Приоритет тем определяется числом объявлений.</p>'}
+    <details><summary>Импортировать запросы</summary>
+    <p>В Вордстате выберите Ингушетию и «Топы запросов». Скопируйте два столбца с фразой и частотностью. Для недвижимости укажите Назрань в запросе.</p>
+    <form method="post"><input type="hidden" name="csrf" value="{session['csrf']}">
+    <label>Дата выгрузки<input type="date" name="day" required value="{today}" max="{today}"></label>
+    <textarea name="sheet" required rows="6" style="width:100%" maxlength="20000" aria-label="Фраза и число запросов"></textarea>
+    <button name="action" value="import">Загрузить данные</button></form></details>
+    <p>До одного черновика в день. Публикация после проверки редактором.</p>{form("daily","Запустить ежедневный подбор")}</section>
     <section><h2>OpenRouter · только бесплатно</h2><p>{market.MODEL} · {key}</p>
     <div class="row">{form("check","Проверить модель и ключ")}<small>Один сохранённый абзац на срез. Публикация вручную.</small></div></section>
     <section><div class="row"><h2>Цены и статьи</h2>{form("collect","Собрать свежие данные")}</div>
@@ -147,8 +170,13 @@ def clock(ts):
     return datetime.fromtimestamp(ts,market.MSK).strftime("%d.%m.%Y %H:%M")
 
 
-def perform(folder,action,item):
+def perform(folder,action,item,sheet="",day=""):
+    if action=="daily":
+        return market_daily.run(folder)
     with closing(market.connect(folder)) as db:
+        if action=="import":
+            n=market_daily.import_sheet(db,sheet,day)
+            return f"Подходящих тем в выгрузке — {n}."
         if action=="check":
             if not market.free_model():
                 return "Генерация остановлена. Модель не бесплатна."
@@ -173,6 +201,14 @@ def perform(folder,action,item):
             return "Версия изменилась. Проверьте текст заново."
         if action=="write":
             return market.generate(db,key,market.secret(folder))
+        if action=="edit":
+            note=sheet.replace("\r","").strip()
+            if len(note.split("\n\n"))!=3 or not market.safe_note(note):
+                return "Проверьте текст. Нужны три абзаца по 80–650 знаков без чисел, ссылок и разметки."
+            with db:
+                updated=db.execute("UPDATE reports SET note=? WHERE id=? AND status='draft' AND note=?",
+                                   (note,key,row["note"]))
+            return "Черновик сохранён." if updated.rowcount else "Версия изменилась."
         if action=="edit_ai":
             return market.generate(db,key,market.secret(folder),editorial=True)
         if action in ("accept_note","drop_note"):
@@ -224,7 +260,7 @@ def install(app,folder,canon,clear):
             days=r.query.get("days","7")
             return html(await asyncio.to_thread(dashboard,folder,path,session,int(days) if days in ("1","7","30") else 7))
         if (r.headers.get("Origin")!=canon or r.content_type!="application/x-www-form-urlencoded"
-                or not 1 <= (r.content_length or 0) <= 1024):
+                or not 1 <= (r.content_length or 0) <= (150000 if session else 1024)):
             return html("Запрос отклонён",403)
         data=await r.post()
         action=data.get("action","")
@@ -252,11 +288,12 @@ def install(app,folder,canon,clear):
         labels=dict(collect="Новый срез",check="Проверка ИИ",write="Черновик ИИ",approve="Одобрение",
                     reject="Отклонение",withdraw="Снятие",edit_ai="Черновик к статье",
                     accept_note="Публикация текста",drop_note="Отклонение текста")
+        labels.update({"import":"Вордстат","daily":"Подбор тем","edit":"Правка статьи"})
         if action not in labels or lock.locked():
             return html("Операция недоступна, обновите страницу.",409)
         async with lock:
             try:
-                msg=await asyncio.to_thread(perform,folder,action,data.get("item",""))
+                msg=await asyncio.to_thread(perform,folder,action,data.get("item",""),data.get("sheet",""),data.get("day",""))
             except Exception:
                 msg="Не удалось выполнить операцию. Проверьте доступность сервиса и версию материала."
             if action in ("approve","withdraw"):

@@ -15,6 +15,8 @@ CSS = (HERE / "market.css").read_text(encoding="utf-8")
 LANDSCAPE = (HERE / "market.svg").read_text(encoding="utf-8")
 SITE = "https://berkatnew.ru"
 ICONS = {
+    "houses":"M2 11L12 3l10 8M5 9v12h14V9M10 21v-7h4v7",
+    "land":"M2 17l5-12h10l5 12-10 4zM7 5l5 16M5 11h14",
     "cars": "M3 16v-5l2-1 2-5h10l2 5 2 1v5H3zm2 0v3m14-3v3M5 10h14M6 13h2m8 0h2",
     "flats": "M4 21V4h10v17M14 9h6v12M2 21h20M8 8h2m-2 4h2m-2 4h2m7-3h.1m-.1 4h.1",
     "arrow": "M4 12h16m-7-7 7 7-7 7",
@@ -38,7 +40,7 @@ def date(ts):
 def listings(slug, low, high):
     t = TOPICS[slug]
     params = {"min":low, "max":high}
-    if slug=="flats":
+    if slug!="cars":
         params["city"] = CITIES[0]
     return escape(f"{SITE}/c/{t['cat']}/{t['sub']}?" + urlencode(params))
 
@@ -63,24 +65,30 @@ def chart(d):
 def story(d, full):
     slug = d["slug"]
     a,b = num(d["q1"]),num(d["q3"])
-    noun = "автомобилей" if slug=="cars" else "квартир"
+    noun = dict(cars="автомобилей",flats="квартир",houses="домов",land="земельных участков")[slug]
     tips = ("Сравнивайте машины одной модели и года выпуска. Уточните пробег и состояние кузова. "
             "Проверьте, указана ли полная стоимость машины или только первый платёж." if slug=="cars" else
             "Сопоставьте площадь, район и состояние отделки. Разделите полную цену каждой квартиры "
             "на её площадь, чтобы сравнить стоимость квадратного метра.")
-    if d["note"]:
-        tips = escape(d["note"])
+    if slug=="houses":
+        tips="Сравните площадь дома и участка, состояние крыши и отопления. Уточните, входят ли в стоимость хозяйственные постройки."
+    if slug=="land":
+        tips="Сравните стоимость сотки и расходы на подведение коммуникаций. Уточните границы участка и разрешённое использование земли."
+    parts=escape(d["note"]).split("\n\n") if d["note"] else [tips]
+    tips=parts[0]
     if full:
         i = d["counts"].index(max(d["counts"]))
         lower, upper = TOPICS[slug]["bounds"][i:i+2]
         offers = d["counts"][i]
         share = round(100 * offers / d["n"])
+        guide="".join(f"<h3>{heading}</h3><p>{paragraph}</p>" for heading,paragraph in zip(
+            ("Что влияет на сравнение","Как проверить низкую цену","Что спросить перед просмотром"),parts))
         return f"""<section class="panel story"><span class="over">Разбор цен</span><h2>Как сравнивать предложения</h2>
         <p>За период с {date(d['start'])} по {date(d['end'])} медианная цена {noun} в выборке составила
         <b>{num(d['median'])} ₽</b>. Это середина ряда, если расположить цены от меньшей к большей.</p>
         <p>Между нижним и верхним квартилями — <b>от {a} до {b} ₽</b>. На этот интервал приходится примерно половина предложений. Он не определяет справедливую цену конкретного объекта.</p>
         <p>В диапазоне от {num(lower)} до {num(upper)} ₽ больше всего объявлений в этой разбивке — {num(offers)} из {num(d['n'])} ({share}%). Границы интервалов различаются, поэтому по числу объявлений нельзя судить о спросе.</p>
-        <h3>На что обратить внимание</h3><p>{tips}</p>
+        {guide}
         <a class="action" href="{listings(slug,d['q1'],d['q3'])}">Посмотреть предложения {icon('arrow')}</a></section>"""
     return f"""<section class="panel story"><span class="over">Разбор цен</span><h2>На какой бюджет ориентироваться?</h2>
     <p>Примерно половина предложений попадает в диапазон <b>от {a} до {b} ₽</b>.</p>
@@ -123,6 +131,7 @@ def render(data, slug, full, canonical, noindex):
     <p>Источник — объявления Berkat New, активные по данным базы на {date(d['end'])}. Учитываем публикации за последние {DAYS} дней по московскому времени. Города выборки — {region}.</p>
     <p>Берём цены в рублях от {num(spec['bounds'][0])} до {num(spec['bounds'][-1])} ₽ исключая верхнюю границу. Исключаем повторы с одинаковым городом, ценой, заголовком и описанием, а также явные запросы на покупку, аренду и авансовые платежи. Фильтры могут пропустить ошибки продавцов.</p>
     <p>Это запрашиваемые цены. Итоговые суммы сделок неизвестны. В каталоге отображаются текущие предложения по цене, без ограничений среза по дате и повторам. Для автомобилей открыт весь регион.</p></details></aside></div>
+    <div class="related">{''.join(f'<a href="/prices/{k}">{TOPICS[k]["title"]}</a>' for k in TOPICS if k in data and (not full or k!=slug))}</div>
     <footer>Обзор Berkat New · {date(d['start'])} — {date(d['end'])}</footer></main></body></html>"""
 
 

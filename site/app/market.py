@@ -61,6 +61,9 @@ def enqueue(db, d):
 
 def safe_note(text):
     # Reject numerical claims, markup, links and contact details. Review prose separately.
+    if isinstance(text,str) and "\n\n" in text:
+        parts=text.split("\n\n")
+        return len(parts)==len(set(parts))==3 and all(safe_note(p) for p in parts)
     return (isinstance(text,str) and 80 <= len(text) <= 650
             and re.fullmatch(r"[А-Яа-яЁё ,.:!?«»—–\-]+",text)
             and not re.search(r"\b(?:нол|нул|один|одн|дв[аеу]|три|четыр|пят|шест|семь|восем|девят|десят|сот|тысяч|миллион|процент|рубл|вдвое|втрое|половин|большинств|вырос|сниз|подешев|подорож)\w*",text,re.I))
@@ -110,23 +113,32 @@ def generate(db, key, token, call=request_json, *, editorial=False):
             raise ValueError()
         facts = {k:d[k] for k in ("n","q1","median","q3")}
         facts["topic"] = TOPICS[d["slug"]]["title"]
+        focus={"houses":"площадь и материал стен дома, ремонт крыши, отопление и подключение воды",
+               "land":"площадь участка и подъезд к нему, стоимость подключения электричества, границы участка",
+               "cars":"год выпуска и пробег, стоимость ремонта кузова, история обслуживания",
+               "flats":"площадь квартиры и этаж, замена проводки, состояние отделки"}[d["slug"]]
         response = call("chat/completions",token,{
             "model": MODEL, "max_tokens": 2048, "reasoning":{"enabled":False}, "temperature": 0.2,
             "provider":{"allow_fallbacks":False,"max_price":{"prompt":0,"completion":0,"request":0}},
             "messages":[{"role":"system","content":
-                "Ты редактор сайта объявлений. Напиши только короткий абзац из двух предложений на русском языке "
-                "для покупателя по теме из данных. Начни с глагола в повелительном наклонении во множественном числе. "
-                "Дай практический совет, какие характеристики сравнить, а затем какой вопрос задать продавцу, "
-                "если цена заметно ниже медианы. Используй косвенную речь без цитат. Уточни, какие документы или "
-                "недостатки проверить. Не определяй статистические термины. Не указывай суммы, количества, "
-                "доли, числа даже прописью или динамику цен. Не придумывай факты. Только кириллица, пробелы, "
-                "запятые и точки. Длина от ста до трёхсот символов."},
+                "Напиши по-русски короткий практический разбор для покупателя. Только три абзаца без заголовков, "
+                "разделяй пустой строкой. В каждом абзаце по два коротких предложения, от ста до двухсот символов. "
+                "Начни абзацы словами Сравните, Проверьте, Уточните соответственно. "
+                "Темы абзацев по порядку — "+focus+". Объясни, как покупатель может проверить эти детали. "
+                "Обращайся на вы. Без юридических советов, выводов о рынке, чисел даже прописью, долей и сумм. "
+                "Пиши исключительно русскими буквами. Не используй иностранные слова и разметку."},
                 {"role":"user","content":json.dumps(facts,ensure_ascii=False)}]})
-        note = " ".join(response["choices"][0]["message"]["content"].split())
-        if not safe_note(note):
-            raise ValueError()
+        body=response["choices"][0]["message"]["content"].strip()
+        parts=[" ".join(p.split()) for p in re.split(r"\n\s*\n",body)]
+        if len(parts)==1:
+            parts=[p.strip() for p in body.splitlines() if p.strip()]
+        note="\n\n".join(parts)
+        if len(parts)!=3 or not safe_note(note):
+            return "Генерация отложена на час. Ответ не прошёл проверку структуры или текста."
+    except urllib.error.HTTPError as exc:
+        return f"Генерация отложена на час. OpenRouter HTTP {exc.code}."
     except Exception:
-        return "Генерация отложена на час. Лимит, недоступная модель или ответ не прошёл проверку."
+        return "Генерация отложена на час. Модель недоступна или ответ неполный."
     with db:
         if editorial:
             changed=db.execute("UPDATE reports SET pending=? WHERE id=? AND status='approved' AND note='' AND pending=''",(note,key))

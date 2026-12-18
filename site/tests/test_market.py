@@ -88,6 +88,9 @@ def generate_tests(db,key):
         return lambda *args: fake("models") if args[0]=="models" else {"choices":[{"message":{"content":note}}]}
     deferred(response("Сумма выросла на 500 рублей. "*5))
     note = "Для сравнения предложений ориентируйтесь на медиану и учитывайте состояние автомобиля при выборе."
+    deferred(response(note))
+    note="\n\n".join((note,"Уточните причину низкой цены и проверьте, потребуются ли расходы на ремонт кузова автомобиля.",
+                      "До осмотра попросите продавца подробно рассказать об истории обслуживания автомобиля."))
     row = db.execute("SELECT * FROM reports").fetchone()
     digest = market.revision(row)
     assert "Проверьте" in market.generate(db,key,"test",response(note))
@@ -130,7 +133,8 @@ async def run():
         assert 'href="/prices"' in await get("/")
         assert (await get("/sitemap-pages.xml")).count("/prices")==2
         assert 'href="/prices/cars"' in await get("/prices")
-        assert row["note"] in await get("/prices/cars")
+        article=await get("/prices/cars")
+        assert all(p in article for p in row["note"].split("\n\n"))
         await get("/prices/flats",404)
         assert "noindex" in await get("/prices?topic=cars")
         with db:

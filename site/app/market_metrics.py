@@ -9,9 +9,9 @@ from aiohttp import web
 from market_stats import MSK
 
 PAGES = dict(home="Главная", catalog="Каталог", city="Города", ad="Объявления",
-             prices="Обзор цен", cars="Статья · авто", flats="Статья · квартиры", other="Прочие")
+             prices="Обзор цен", cars="Статья · авто", flats="Статья · квартиры", houses="Статья · дома",land="Статья · участки",other="Прочие")
 SOURCES = dict(google="Google", yandex="Яндекс", direct="Без источника", internal="Внутри сайта", external="Другие сайты")
-CLICKS = dict(cars="Автомобили", flats="Квартиры")
+CLICKS = dict(cars="Автомобили", flats="Квартиры",houses="Дома",land="Участки")
 TRACK = """<script>(() => {
 if(navigator.webdriver || /bot|spider|crawler|headless/i.test(navigator.userAgent))return;
 const send=s=>navigator.sendBeacon && navigator.sendBeacon('/api/market-event',s);
@@ -24,7 +24,7 @@ function view(){
  const p=location.pathname;
  if(last===p)return;
  last=p;
- const page=p==='/'?'home':p==='/prices'?'prices':p==='/prices/cars'?'cars':p==='/prices/flats'?'flats':p.startsWith('/ad/')?'ad':p.startsWith('/g/')?'city':p.startsWith('/c/')||p==='/cats'?'catalog':'other';
+ const page=p==='/'?'home':p==='/prices'?'prices':/^\\/prices\\/(cars|flats|houses|land)$/.test(p)?p.split('/')[2]:p.startsWith('/ad/')?'ad':p.startsWith('/g/')?'city':p.startsWith('/c/')||p==='/cats'?'catalog':'other';
  send(page+':'+source);source='internal';
 }
 view();
@@ -33,7 +33,7 @@ const push=history.pushState;
 history.pushState=function(...args){const result=push.apply(this,args);view();return result};
 document.addEventListener('click',e=>{
  if(e.target.closest('a.action,.chart a')&&location.pathname.startsWith('/prices'))
- send('click:'+(location.pathname==='/prices/flats'||new URLSearchParams(location.search).get('topic')==='flats'?'flats':'cars'));
+ send('click:'+(location.pathname.split('/')[2]||document.querySelector('nav [aria-current]')?.href.split('topic=')[1]||'cars'));
 },true);
 })();</script>"""
 
