@@ -35,6 +35,7 @@ async def run():
         csrf=re.search('name="csrf" value="([^"]+)',await page())[1]
         await post("collect",403)
         await post("collect",csrf=csrf)
+        assert 'target="_blank" rel="noopener noreferrer"' in await page()
         item=re.search('name="item" value="([^"]+:\\w+)"',await page())[1]
         assert "Предпросмотр" in await page(path+"?preview="+item.split(":")[0])
         assert not market.reports(folder)

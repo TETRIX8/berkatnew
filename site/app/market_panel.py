@@ -85,7 +85,7 @@ def dashboard(folder,path,session,days):
         name=market.TOPICS[d["slug"]]["title"]
         status=row["status"]
         label=dict(draft="Черновик",approved="Одобрено",archived="Архив",rejected="Отклонено")[status]
-        actions=f'<a href="{path}?preview={row["id"]}">Читать статью</a>'
+        actions=f'<a target="_blank" rel="noopener noreferrer" href="{path}?preview={row["id"]}">Читать статью ↗</a>'
         if status=="draft" and row["stamp"]>=time.time()-market.MAX_AGE:
             if not row["note"]:
                 if row["retry"]>time.time():
