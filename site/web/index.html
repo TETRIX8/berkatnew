@@ -75,6 +75,22 @@
 <div class="toasts" id="toasts" aria-live="polite"></div>
 <div class="lb" id="lb" hidden></div>
 
+<script>
+  if (location.hostname === 'berkatnew.ru' && !window.vai) {
+    window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
+    window.va('beforeSend', function (event) {
+      // Never send search terms, filter values or fragments to analytics.
+      var url = new URL(event.url, location.origin);
+      if (!/^\/(?:|cats|rights|search|fav|ad\/\d+|[cg]\/[a-z0-9-]+(?:\/[a-z0-9-]+){0,2})$/.test(url.pathname)) return null;
+      event.url = url.origin + url.pathname;
+      return event;
+    });
+    var analytics = document.createElement('script');
+    analytics.src = '/_vercel/insights/script.js';
+    analytics.defer = true;
+    document.head.appendChild(analytics);
+  }
+</script>
 <script type="module" src="/assets/app.js?v=__V__"></script>
 </body>
 </html>
