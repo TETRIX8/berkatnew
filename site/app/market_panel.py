@@ -33,6 +33,10 @@ input{border:1px solid #aac5ba;width:100%;margin:12px 0;cursor:text}.warn{backgr
 form{margin:0;display:flex;gap:8px;flex-wrap:wrap}details{margin-top:12px}summary{cursor:pointer;color:#09644e}
 meter{width:100%;height:14px;accent-color:#06755c}nav{display:flex;gap:6px;flex-wrap:wrap;margin:16px 0}
 .active{color:#fff;background:#084c42}.login{max-width:430px;margin:12vh auto}
+.plot{display:flex;align-items:end;justify-content:space-around;gap:2px;height:118px;margin:12px 0 4px;background:repeating-linear-gradient(0deg,#e1eae6 0 1px,transparent 1px 29px)}
+.plot i{display:block;position:relative;max-width:46px;flex:1;background:var(--ink);border-radius:5px 5px 0 0}
+.plot i:hover{filter:brightness(.76)}.plot b{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);font:600 12px system-ui}
+table{width:100%;font-size:clamp(11px,2vw,15px);text-align:right}td,th{padding:5px 1px;border-bottom:1px solid #e6ede8}td:first-child,th:first-child{text-align:left}
 @media(max-width:740px){.grid{grid-template-columns:1fr;gap:0}section,article{padding:14px;margin:6px 0}main{margin:14px auto}button,a{font-size:14px;padding:10px}}
 """
 
@@ -55,11 +59,27 @@ def login(msg="",status=200):
     <button name="action" value="login">Войти</button></form></section>""",status)
 
 
-def table(title,items):
+def plot(daily,index):
+    if not daily:
+        return ""
+    top=max(v[index] for v in daily.values()) or 1
+    color=("#078468","#5068bf","#c07523")[index]
+    bars=""
+    for day,nums in daily.items():
+        n=nums[index]
+        label=f"<b>{n}</b>" if len(daily)<=7 else ""
+        bars+=f'<i title="{day} · {n}" style="height:{80*n/top:.3f}%">{label}</i>'
+    def short(day):
+        return day[8:10]+"."+day[5:7]
+    last=short(max(daily)) if len(daily)>1 else "МСК"
+    return f'<div class="plot" aria-hidden="true" style="--ink:{color}">{bars}</div><small class="row">{short(min(daily))}<span>{last}</span></small><hr style="border:1px solid #eef2ef">'
+
+
+def table(title,items,daily,index):
     total=max(items.values(),default=0) or 1
     rows="".join(f'<div class="row"><span>{escape(k)}</span><b>{v}</b></div><meter value="{v}" max="{total}"></meter>'
                  for k,v in sorted(items.items(),key=lambda x:-x[1]))
-    return f'<section><h2>{title}</h2><strong>{sum(items.values())}</strong>{rows or "Пока нет данных"}</section>'
+    return f'<section><h2>{title}</h2><strong>{sum(items.values())}</strong>{plot(daily,index)}{rows or "Пока нет данных"}</section>'
 
 
 def dashboard(folder,path,session,days):
@@ -69,6 +89,7 @@ def dashboard(folder,path,session,days):
         <input type="hidden" name="item" value="{ident}">
         <button class="{'warn' if warn else ''}" name="action" value="{action}">{title}</button></form>"""
     pages,sources,clicks,daily=metrics.stats(folder,days)
+    history_rows="".join(f"<tr><td>{day[8:10]}.{day[5:7]}</td><td>{a}</td><td>{b}</td><td>{c}</td></tr>" for day,(a,b,c) in reversed(daily.items()))
     links="".join(f'<a class="{"active" if n==days else ""}" href="{path}?days={n}">{title}</a>'
                   for n,title in [(1,"Сегодня"),(7,"7 дней"),(30,"30 дней")])
     msg=session.pop("msg","")
@@ -94,18 +115,28 @@ def dashboard(folder,path,session,days):
                     actions+=form("write","Запустить ИИ",row)
             actions+=form("approve","Одобрить и опубликовать",row)+form("reject","Отклонить",row,True)
         elif status=="approved":
+            if row["pending"]:
+                label+=" · новый текст ИИ на проверке"
+                actions+=form("accept_note","Опубликовать текст ИИ",row)+form("drop_note","Отклонить текст",row,True)
+            elif not row["note"] and row["stamp"]>=time.time()-market.MAX_AGE:
+                if row["retry"]<=time.time():
+                    actions+=form("edit_ai","Создать черновик ИИ",row)
+                elif row["retry"]<=row["stamp"]+market.MAX_AGE:
+                    actions+=f'<small>Повтор после {clock(row["retry"])}</small>'
+                else:
+                    actions+='<small>Текст ИИ отклонён</small>'
             actions+=form("withdraw","Снять с публикации",row,True)
         if row["stamp"]<time.time()-market.MAX_AGE:
             label+=" · срез устарел"
         cards+=f"""<article><small>{label} · {clock(d['end'])} МСК</small><h2>{name}</h2>
         <p>Медиана предложений · <b>{market_web.num(d['median'])} ₽</b> · {d['n']} объявлений</p>
-        <p>{escape(row['note']) or 'Текст по шаблону'}</p><div class="row">{actions}</div></article>"""
+        <p>{escape(row['pending'] or row['note']) or 'Текст по шаблону'}</p><div class="row">{actions}</div></article>"""
     logs="".join(f'<p><small>{clock(ts)} · {escape(a)}</small><br>{escape(t)}</p>' for ts,a,t in history)
     return f"""<header><div><small>BERKAT NEW / РЕДАКЦИЯ</small><h1>Обзор сайта</h1></div>{form('logout','Выйти')}</header>
-    {notice}<nav>{links}</nav><div class="grid">{table("Просмотры",pages)}{table("Входы на сайт",sources)}{table("Из цен в каталог",clicks)}</div>
+    {notice}<nav>{links}</nav><div class="grid">{table("Просмотры",pages,daily,0)}{table("Входы на сайт",sources,daily,1)}{table("Из цен в каталог",clicks,daily,2)}</div>
     <section>Считаем просмотры разделов и клики, без идентификации людей. Входы исключают внутренние переходы.
     Данные с запуска счётчика, обновление до 10 секунд, время московское.
-    <details><summary>Просмотры по дням</summary>{table("Динамика",daily)}</details></section>
+    <details><summary>Данные по дням</summary><table><tr><th>Дата</th><th>Просмотры</th><th>Входы</th><th>Клики</th></tr>{history_rows}</table></details></section>
     <section><h2>OpenRouter · только бесплатно</h2><p>{market.MODEL} · {key}</p>
     <div class="row">{form("check","Проверить модель и ключ")}<small>Один сохранённый абзац на срез. Публикация вручную.</small></div></section>
     <section><div class="row"><h2>Цены и статьи</h2>{form("collect","Собрать свежие данные")}</div>
@@ -142,6 +173,11 @@ def perform(folder,action,item):
             return "Версия изменилась. Проверьте текст заново."
         if action=="write":
             return market.generate(db,key,market.secret(folder))
+        if action=="edit_ai":
+            return market.generate(db,key,market.secret(folder),editorial=True)
+        if action in ("accept_note","drop_note"):
+            market.review_update(db,key,digest,action=="accept_note")
+            return "Текст опубликован." if action=="accept_note" else "Текст отклонён."
         if action=="withdraw":
             with db:
                 db.execute("UPDATE reports SET status='archived' WHERE id=? AND status='approved'",(key,))
@@ -181,7 +217,7 @@ def install(app,folder,canon,clear):
                 if not row:
                     return html("Нет материала",404)
                 d=json.loads(row["facts"])
-                d.update(note=row["note"],draft=True)
+                d.update(note=row["pending"] or row["note"],draft=True)
                 body=market_web.render({d["slug"]:d},d["slug"],True,canon+"/prices/"+d["slug"],True)
                 body=body.replace('/prices?topic='+d["slug"],path).replace("← Все цены","← Редакция")
                 return web.Response(text=body,headers=HEAD,content_type="text/html")
@@ -214,7 +250,8 @@ def install(app,folder,canon,clear):
             redirect.set_cookie(COOKIE,"",secure=True,httponly=True,samesite="Strict",path="/",max_age=0)
             return redirect
         labels=dict(collect="Новый срез",check="Проверка ИИ",write="Черновик ИИ",approve="Одобрение",
-                    reject="Отклонение",withdraw="Снятие")
+                    reject="Отклонение",withdraw="Снятие",edit_ai="Черновик к статье",
+                    accept_note="Публикация текста",drop_note="Отклонение текста")
         if action not in labels or lock.locked():
             return html("Операция недоступна, обновите страницу.",409)
         async with lock:

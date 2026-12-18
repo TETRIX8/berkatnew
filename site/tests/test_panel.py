@@ -41,13 +41,31 @@ async def run():
         assert not market.reports(folder)
         await post("approve",csrf=csrf,item=item)
         assert market.reports(folder)
+        assert 'value="edit_ai"' in await page()
+        note="Сопоставляйте цены автомобилей с похожим пробегом и обязательно проверяйте состояние кузова."
+        def fake(path,*args):
+            if path=="models":
+                return {"data":[{"id":market.MODEL,"pricing":{"prompt":"0","completion":"0"}}]}
+            return {"choices":[{"message":{"content":note}}]}
+        key=item.split(":")[0]
+        db=market.connect(folder)
+        assert "Проверьте" in market.generate(db,key,"test",fake,editorial=True)
+        assert "не готова" in market.generate(db,key,"test",fake,editorial=True)
+        db.close()
+        assert note in await page(path+"?preview="+key)
+        assert not market.reports(folder)["cars"]["note"]
+        item=re.search('name="item" value="([^"]+:\\w+)"',await page())[1]
+        await post("accept_note",csrf=csrf,item=item)
+        assert market.reports(folder)["cars"]["note"]==note
         await post("withdraw",csrf=csrf,item=item)
         assert not market.reports(folder)
         for msg,code in [("home:google",204),("click:cars",204),("unknown:google",400)]:
             assert (await c.post("/api/market-event",data=msg,headers=headers)).status==code
         await post("logout",csrf=csrf)
         assert "Вход в редакцию" in await page()
-    pages,sources,clicks,_=panel.metrics.stats(folder,1)
+    pages,sources,clicks,daily=panel.metrics.stats(folder,1)
+    assert list(daily.values())==[[1,1,1]]
+    assert 'class="plot"' in panel.plot(daily,0)
     assert pages["Главная"]==sources["Google"]==clicks["Автомобили"]==1
     print("Panel tests passed")
 

@@ -53,19 +53,24 @@ def save(folder, batch):
 
 def stats(folder, days):
     pages, sources, clicks = Counter(), Counter(), Counter()
-    daily = {(today()-timedelta(days=i)).isoformat():0 for i in reversed(range(days))}
+    daily = {(today()-timedelta(days=i)).isoformat():[0,0,0] for i in reversed(range(days))}
     if (folder/"market-metrics.sqlite").exists():
         with closing(sqlite3.connect(folder/"market-metrics.sqlite")) as db:
-            for day,page,src,n in db.execute("SELECT * FROM hits WHERE day>=?",(min(daily),)):
+            first=db.execute("SELECT MIN(day) FROM hits").fetchone()[0]
+            if first:
+                daily={day:v for day,v in daily.items() if day>=first}
+            for day,page,src,n in db.execute("SELECT * FROM hits WHERE day>=?",(min(daily,default=""),)):
                 if day not in daily:
                     continue
                 if page=="click":
                     clicks[CLICKS[src]]+=n
+                    daily[day][2]+=n
                 else:
                     pages[PAGES[page]]+=n
-                    daily[day]+=n
+                    daily[day][0]+=n
                     if src!="internal":
                         sources[SOURCES[src]]+=n
+                        daily[day][1]+=n
     return pages,sources,clicks,daily
 
 

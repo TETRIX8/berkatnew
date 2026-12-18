@@ -13,7 +13,7 @@ from pathlib import Path
 
 from market_stats import DAYS, MIN_SAMPLE, MSK, TOPICS, collect
 
-MODEL = "google/gemma-4-31b-it:free"
+MODEL = "nvidia/nemotron-3.5-lightning:free"
 BASE = "https://openrouter.ai/api/v1/"
 MAX_AGE = 45 * 86400
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
@@ -26,6 +26,8 @@ def connect(folder):
         id TEXT PRIMARY KEY, slug TEXT, stamp INTEGER, facts TEXT, note TEXT DEFAULT '',
         status TEXT DEFAULT 'draft', retry INTEGER DEFAULT 0, reviewed INTEGER,
         UNIQUE(slug,stamp))""")
+    if "pending" not in {r[1] for r in db.execute("PRAGMA table_info(reports)")}:
+        db.execute("ALTER TABLE reports ADD COLUMN pending TEXT NOT NULL DEFAULT ''")
     return db
 
 
@@ -60,7 +62,7 @@ def enqueue(db, d):
 def safe_note(text):
     # Reject numerical claims, markup, links and contact details. Review prose separately.
     return (isinstance(text,str) and 80 <= len(text) <= 650
-            and re.fullmatch(r"[А-Яа-яЁё ,.!?«»—–\-]+",text)
+            and re.fullmatch(r"[А-Яа-яЁё ,.:!?«»—–\-]+",text)
             and not re.search(r"\b(?:нол|нул|один|одн|дв[аеу]|три|четыр|пят|шест|семь|восем|девят|десят|сот|тысяч|миллион|процент|рубл|вдвое|втрое|половин|большинств|вырос|сниз|подешев|подорож)\w*",text,re.I))
 
 
@@ -90,14 +92,14 @@ def free_model(call=request_json):
         float(rates.get(k,0)) == 0 for k in ("request","internal_reasoning","input_cache_read","input_cache_write"))
 
 
-def generate(db, key, token, call=request_json):
+def generate(db, key, token, call=request_json, *, editorial=False):
     if not token:
         return "Нет серверного ключа. Черновик сохранён."
     now = int(time.time())
     with db:
-        changed = db.execute("""UPDATE reports SET retry=? WHERE id=? AND status='draft'
-                            AND note='' AND retry<=? AND stamp>=?""",
-                            (now+3600,key,now,now-MAX_AGE)).rowcount
+        changed = db.execute("""UPDATE reports SET retry=? WHERE id=? AND status=?
+                            AND note='' AND pending='' AND retry<=? AND stamp>=?""",
+                            (now+3600,key,"approved" if editorial else "draft",now,now-MAX_AGE)).rowcount
     if not changed:
         return "Запись не готова к генерации."
     try:
@@ -109,13 +111,16 @@ def generate(db, key, token, call=request_json):
         facts = {k:d[k] for k in ("n","q1","median","q3")}
         facts["topic"] = TOPICS[d["slug"]]["title"]
         response = call("chat/completions",token,{
-            "model": MODEL, "max_tokens": 400, "temperature": 0.2,
+            "model": MODEL, "max_tokens": 2048, "reasoning":{"enabled":False}, "temperature": 0.2,
             "provider":{"allow_fallbacks":False,"max_price":{"prompt":0,"completion":0,"request":0}},
             "messages":[{"role":"system","content":
-                "Напиши на русском короткий абзац для покупателя по срезу цен предложений. "
-                "Объясни, как пользоваться медианой и межквартильным диапазоном для сравнения. "
-                "Только обычный текст от ста до четырёхсот символов, без чисел даже прописью, "
-                "ссылок, прогнозов, динамики, причин и иных фактов. Числа будут вставлены отдельно."},
+                "Ты редактор сайта объявлений. Напиши только короткий абзац из двух предложений на русском языке "
+                "для покупателя по теме из данных. Начни с глагола в повелительном наклонении во множественном числе. "
+                "Дай практический совет, какие характеристики сравнить, а затем какой вопрос задать продавцу, "
+                "если цена заметно ниже медианы. Используй косвенную речь без цитат. Уточни, какие документы или "
+                "недостатки проверить. Не определяй статистические термины. Не указывай суммы, количества, "
+                "доли, числа даже прописью или динамику цен. Не придумывай факты. Только кириллица, пробелы, "
+                "запятые и точки. Длина от ста до трёхсот символов."},
                 {"role":"user","content":json.dumps(facts,ensure_ascii=False)}]})
         note = " ".join(response["choices"][0]["message"]["content"].split())
         if not safe_note(note):
@@ -123,12 +128,31 @@ def generate(db, key, token, call=request_json):
     except Exception:
         return "Генерация отложена на час. Лимит, недоступная модель или ответ не прошёл проверку."
     with db:
-        db.execute("UPDATE reports SET note=? WHERE id=? AND status='draft' AND note=''",(note,key))
+        if editorial:
+            changed=db.execute("UPDATE reports SET pending=? WHERE id=? AND status='approved' AND note='' AND pending=''",(note,key))
+        else:
+            changed=db.execute("UPDATE reports SET note=? WHERE id=? AND status='draft' AND note=''",(note,key))
+        if not changed.rowcount:
+            return "Статус изменился, текст не сохранён."
     return "Проверьте текст перед публикацией."
 
 
 def revision(row):
-    return hashlib.sha256((row["facts"]+row["note"]).encode()).hexdigest()[:12]
+    return hashlib.sha256((row["facts"]+row["note"]+row["pending"]).encode()).hexdigest()[:12]
+
+
+def review_update(db,key,digest,publish):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("SELECT * FROM reports WHERE id=? AND status='approved'",(key,)).fetchone()
+        if not row or revision(row)!=digest or not safe_note(row["pending"]):
+            raise ValueError("Повторно проверьте текст")
+        if publish:
+            if row["stamp"]<time.time()-MAX_AGE or not valid(json.loads(row["facts"])):
+                raise ValueError("Срез устарел")
+            db.execute("UPDATE reports SET note=pending,pending='',reviewed=? WHERE id=?",(int(time.time()),key))
+        else:
+            db.execute("UPDATE reports SET pending='',retry=? WHERE id=?",(row["stamp"]+MAX_AGE+1,key))
 
 
 def review(db, key, digest, publish):
