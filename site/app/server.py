@@ -28,6 +28,7 @@ from PIL import Image, ImageOps
 
 import berkat_parser as bp
 import market_web
+import market_panel
 
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 WEB = Path(os.environ.get("WEB_DIR", "/web"))
@@ -1553,6 +1554,7 @@ async def spa(request):
                    if market_web.paths(DATA) else "")
     body = (INDEX_TPL.replace("<!--META-->", "\n".join(head))
             .replace('<!--MARKET-->', market_link)
+            .replace('</body>', market_panel.tracker(DATA) + '</body>')
             .replace('<main id="app" tabindex="-1"></main>', f'<main id="app" tabindex="-1">{pg["body"]}</main>')
             .replace('<div class="ftr-cols" id="ftr-cats"></div>', f'<div class="ftr-cols" id="ftr-cats">{ftr}</div>')
             .replace('<span id="year"></span>', f'<span id="year">{time.gmtime().tm_year}</span>'))
@@ -1743,6 +1745,7 @@ async def on_stop(app):
 def make_app() -> web.Application:
     app = web.Application(middlewares=[errors_mw])
     market_web.install(app, DATA, CANON)
+    market_panel.install(app, DATA, CANON, lambda: (_page_cache.clear(), _sm_cache.clear()))
     app.router.add_get("/api/meta", api_meta)
     app.router.add_get("/api/photos-todo", api_photos_todo)
     app.router.add_get("/api/home", api_home)

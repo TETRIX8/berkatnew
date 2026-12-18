@@ -78,6 +78,18 @@ def request_json(endpoint, key=None, payload=None):
         return json.load(res)
 
 
+def secret(folder):
+    path = folder/"market-openrouter.key"
+    return os.environ.get("OPENROUTER_API_KEY") or (path.read_text().strip() if path.is_file() else "")
+
+
+def free_model(call=request_json):
+    model = next(m for m in call("models")["data"] if m["id"] == MODEL)
+    rates = model["pricing"]
+    return MODEL.endswith(":free") and all(float(rates[k]) == 0 for k in ("prompt","completion")) and all(
+        float(rates.get(k,0)) == 0 for k in ("request","internal_reasoning","input_cache_read","input_cache_write"))
+
+
 def generate(db, key, token, call=request_json):
     if not token:
         return "Нет серверного ключа. Черновик сохранён."
@@ -92,11 +104,7 @@ def generate(db, key, token, call=request_json):
         d = json.loads(db.execute("SELECT facts FROM reports WHERE id=?",(key,)).fetchone()[0])
         if not valid(d):
             raise ValueError()
-        model = next(m for m in call("models")["data"] if m["id"] == MODEL)
-        rates = model["pricing"]
-        if not MODEL.endswith(":free") or any(float(rates[k]) != 0 for k in ("prompt","completion")):
-            raise ValueError()
-        if any(float(rates.get(k,0)) != 0 for k in ("request","internal_reasoning","input_cache_read","input_cache_write")):
+        if not free_model(call):
             raise ValueError()
         facts = {k:d[k] for k in ("n","q1","median","q3")}
         facts["topic"] = TOPICS[d["slug"]]["title"]
@@ -176,9 +184,7 @@ def main():
             for row in db.execute("SELECT * FROM reports WHERE status='draft' ORDER BY stamp DESC"):
                 print(row["id"],revision(row),row["facts"],row["note"] or "Текст по шаблону")
         if args.command=="write":
-            secret = DATA/"market-openrouter.key"
-            token = os.environ.get("OPENROUTER_API_KEY") or (secret.read_text().strip() if secret.is_file() else "")
-            print(generate(db,args.id,token))
+            print(generate(db,args.id,secret(DATA)))
         if args.command in ("approve","reject"):
             review(db,args.id,args.digest,args.command=="approve")
 

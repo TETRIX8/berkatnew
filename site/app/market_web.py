@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 from aiohttp import web
 
 import market
+import market_metrics
 from market_stats import CITIES, DAYS, MSK, TOPICS
 
 HERE = Path(__file__).parent
@@ -141,7 +142,10 @@ def install(app, folder, canon, preview=False):
         headers = {"Cache-Control":"no-store" if preview else "public, max-age=300"}
         if hidden:
             headers["X-Robots-Tag"] = "noindex"
-        return web.Response(text=render(data,slug,bool(article),canon+request.path,hidden),
+        html = render(data,slug,bool(article),canon+request.path,hidden)
+        if not preview and (folder/"market-panel.json").is_file():
+            html = html.replace("</body>",market_metrics.TRACK+"</body>")
+        return web.Response(text=html,
                             content_type="text/html",headers=headers)
     app.router.add_get("/prices",report)
     app.router.add_get("/prices/{slug}",report)
