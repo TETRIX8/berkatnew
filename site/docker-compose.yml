@@ -10,7 +10,7 @@ x-env: &env
   DATA_DIR: /data
   WEB_DIR: /web
   SITE_NAME: Berkat New
-  QUICK_EVERY: "600"      # каждые 10 минут — первые страницы всех категорий
+  QUICK_EVERY: "600"      # пауза между проверками выгрузки
   QUICK_PAGES: "3"
   FULL_EVERY: "21600"     # раз в 6 часов — полный проход (и удаление снятых объявлений)
   IMG_CACHE_MB: "2500"
@@ -35,6 +35,7 @@ services:
     environment:
       <<: *env
       ROLE: crawler
+      SOURCE: github
     volumes:
       - ./data:/data
     mem_limit: 512m

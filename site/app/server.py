@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 import aiohttp
@@ -46,7 +47,7 @@ IMG_WIDTHS = (240, 400, 640, 960)
 ROLE = os.environ.get("ROLE", "all")  # all | web | crawler
 # Data source: berkat.ru directly, or the JSON that the GitHub Action of TETRIX8/berkatnew publishes
 # (parsed_data/, parser v3). "auto" = GitHub data whenever it is newer + direct crawl while berkat.ru answers.
-SOURCE = os.environ.get("SOURCE", "auto")  # auto | direct | github
+SOURCE = os.environ.get("SOURCE", "github")  # direct and auto require explicit opt-in
 GITHUB_DATA = os.environ.get("GITHUB_DATA",
                              "https://raw.githubusercontent.com/TETRIX8/berkatnew/main/parsed_data").rstrip("/")
 
@@ -312,6 +313,9 @@ async def crawl_github() -> bool:
             return None
 
         idx = await get("index.json")
+        if SOURCE == "github" and (not isinstance(idx, dict) or idx.get("version") != 4):
+            print("[github] missing or incompatible v4 index; keeping local data")
+            return False
         if idx and (idx.get("version") or 0) >= 4:
             return await _github_v4(idx, get)
         if not idx or (idx.get("version") or 0) < 3:
@@ -354,29 +358,55 @@ async def crawl_github() -> bool:
             crawl_state["progress"] = ""
 
 
+def _newer_snapshot(stamp, previous):
+    try:
+        dt = datetime.fromisoformat(stamp)
+        return (dt.tzinfo is not None and dt.timestamp() <= time.time() + 300
+                and (not previous or dt > datetime.fromisoformat(previous)))
+    except (ValueError, TypeError):
+        return False
+
+
 async def _github_v4(idx: dict, get) -> bool:
     """Incremental export: new.json = only new/changed ads, ids.json = ids of every live ad (weekly)."""
     did = False
-    new = idx.get("new") or {}
-    if new.get("updated_at") and new["updated_at"] != kv_get("gh_new_at"):
+    new = idx.get("new")
+    if not isinstance(new, dict) or not new.get("updated_at"):
+        return False
+    previous = kv_get("gh_new_at")
+    if new["updated_at"] != previous:
+        if not _newer_snapshot(new.get("updated_at"), previous):
+            return False
         data = await get(idx.get("files", {}).get("new", "new.json"))
-        if data is not None:
-            ads = [a for a in map(gh_record_to_ad, data.get("ads", [])) if a]
-            n = await asyncio.get_running_loop().run_in_executor(pool, save_ads, ads) if ads else 0
-            kv_set("gh_new_at", new["updated_at"])
-            print(f"[github] new.json: {n} новых/обновлённых ({new['updated_at']})")
-            did = True
+        rows = data.get("ads") if isinstance(data, dict) else None
+        if (not isinstance(rows, list) or not rows or data.get("updated_at") != new["updated_at"]
+                or data.get("count") != len(rows) or new.get("count") != len(rows)):
+            print("[github] empty, incomplete or mismatched new.json; keeping local data")
+            return False
+        try:
+            ads = [a for a in map(gh_record_to_ad, rows) if a]
+        except (ValueError, TypeError, AttributeError):
+            return False
+        if len(ads) != len(rows) or len({a["id"] for a in ads}) != len(rows):
+            return False
+        n = await asyncio.get_running_loop().run_in_executor(pool, save_ads, ads)
+        kv_set("gh_new_at", new["updated_at"])
+        print(f"[github] new.json: {n} новых/обновлённых ({new['updated_at']})")
+        did = True
     ids = idx.get("ids") or {}
-    if ids.get("updated_at") and ids["updated_at"] != kv_get("gh_ids_at"):
+    if _newer_snapshot(ids.get("updated_at"), kv_get("gh_ids_at")):
         data = await get(idx.get("files", {}).get("ids", "ids.json"))
-        if data is not None:
+        cats = data.get("categories") if isinstance(data, dict) else None
+        if (isinstance(cats, dict) and cats and data.get("updated_at") == ids["updated_at"]
+                and time.time() - 86400 < datetime.fromisoformat(ids["updated_at"]).timestamp() <= time.time()
+                and all(isinstance(c, dict) and isinstance(c.get("ids"), list) and c["ids"]
+                        and all(type(i) is int and i > 0 for i in c["ids"])
+                        and c.get("pages") and c.get("pages_ok") == c["pages"] for c in cats.values())
+                and sum(len(c["ids"]) for c in cats.values()) == ids.get("count") and ids["count"] > 0):
             def prune():
                 gone_total = 0
                 for cat, c in (data.get("categories") or {}).items():
                     live = c.get("ids") or []
-                    if not live or (c.get("pages_ok") or 0) < (c.get("pages") or 1) * 0.97:
-                        print(f"[github] ids {cat}: неполный проход, удаление пропущено")
-                        continue
                     with db:
                         db.execute("CREATE TEMP TABLE IF NOT EXISTS live_ids(id INTEGER PRIMARY KEY)")
                         db.execute("DELETE FROM live_ids")
