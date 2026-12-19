@@ -214,6 +214,7 @@ async def crawl(full: bool):
     crawl_state["running"] = kind
     started = int(time.time())
     total = 0
+    complete = True
     try:
         async with bp.Fetcher(concurrency=3 if full else 4, delay=0.2 if full else 0.05) as f:
             for c in bp.CATEGORIES:
@@ -222,10 +223,17 @@ async def crawl(full: bool):
                     ads, ok, pages = await bp.crawl_category(f, c["slug"], None if full else QUICK_PAGES)
                     if ads:
                         total += await asyncio.get_running_loop().run_in_executor(pool, save_ads, ads)
+                except bp.SourceRefused as exc:
+                    mark_source_down(exc.delay)
+                    print(f"[{kind}] {c['slug']}: {exc}; pass stopped")
+                    return
                 except Exception as exc:
+                    complete = False
                     print(f"[{kind}] {c['slug']} failed: {exc!r}")
                     continue
-                if full and pages and ok >= pages * 0.97:
+                if not ads or not pages or ok < pages * 0.97:
+                    complete = False
+                elif full:
                     prev = kv_get(f"full_start:{c['slug']}")
                     if prev:
                         with db:
@@ -234,9 +242,12 @@ async def crawl(full: bool):
                             print(f"[{c['slug']}] удалено исчезнувших: {gone}")
                     kv_set(f"full_start:{c['slug']}", started)
                 print(f"[{kind}] {c['slug']}: {len(ads)} ads, pages {ok}/{pages}")
+        if not total:
+            print(f"[{kind}] no ads saved; keeping previous success timestamps")
+            return
         with db:
             kv_set("last_crawl_at", int(time.time()))
-            if full:
+            if full and complete:
                 kv_set("last_full_at", int(time.time()))
         refresh_meta()
         print(f"[{kind}] done: {total} ads in {int(time.time()) - started}s")
@@ -264,7 +275,11 @@ async def source_alive() -> bool:
     try:
         async with aiohttp.ClientSession(headers={"User-Agent": bp.USER_AGENT}) as s:
             async with s.get(bp.BASE_URL + "/", timeout=aiohttp.ClientTimeout(total=12)) as r:
-                return r.status < 500
+                if r.status in (403, 429):
+                    refusal = bp.SourceRefused(r.status, r.headers.get("Retry-After"))
+                    mark_source_down(refusal.delay)
+                    print(f"[direct] {refusal}")
+                return r.status == 200
     except Exception:
         return False
 
@@ -491,9 +506,13 @@ async def scheduler(app=None):
                         await import_photos()
                     except Exception as exc:
                         print("[photos]", exc)
-            if SOURCE == "direct" or (SOURCE == "auto" and await source_alive()):
-                last_full = kv_get("last_full_at") or 0
-                await crawl(full=time.time() - last_full > FULL_EVERY)
+            if not source_down() and (SOURCE == "direct" or (SOURCE == "auto" and await source_alive())):
+                # A failed full sweep must not turn every quick tick into a full sweep.
+                last_full = max(kv_get("last_full_at") or 0, kv_get("full_attempt_at") or 0)
+                full = time.time() - last_full > FULL_EVERY
+                if full:
+                    kv_set("full_attempt_at", int(time.time()))
+                await crawl(full=full)
             elif SOURCE == "auto":
                 print("[direct] berkat.ru недоступен с сервера — данные только из GitHub")
         except Exception as exc:

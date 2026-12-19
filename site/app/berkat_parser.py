@@ -289,11 +289,29 @@ def parse_detail_page(html: str) -> dict:
     return out
 
 
+class SourceRefused(Exception):
+    """Stop the current pass instead of retrying an access or rate restriction."""
+
+    def __init__(self, status, retry_after=None):
+        self.status = status
+        self.delay = 3600
+        if retry_after:
+            try:
+                from email.utils import parsedate_to_datetime
+                seconds = (int(retry_after) if retry_after.isdigit() else
+                           int(parsedate_to_datetime(retry_after).timestamp() - time.time()) + 1)
+                self.delay = max(self.delay, seconds)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        super().__init__(f"HTTP {status}, pause {self.delay}s")
+
+
 class Fetcher:
     """Polite HTTP client: limited concurrency, retries with backoff."""
 
     def __init__(self, concurrency: int = 3, delay: float = 0.15):
         self.sem = asyncio.Semaphore(concurrency)
+        self.refusal = None
         self.delay = delay
         self.session: aiohttp.ClientSession | None = None
 
@@ -312,7 +330,12 @@ class Fetcher:
         for attempt in range(retries):
             try:
                 async with self.sem:
+                    if self.refusal:
+                        raise self.refusal
                     async with self.session.get(url) as r:
+                        if r.status in (403, 429):
+                            self.refusal = SourceRefused(r.status, r.headers.get("Retry-After"))
+                            raise self.refusal
                         if r.status == 200:
                             body = (await r.read()).decode("utf-8", errors="replace")
                             await asyncio.sleep(self.delay)
@@ -335,6 +358,8 @@ async def crawl_category(fetcher: Fetcher, slug: str, max_pages: int | None = No
     if not html:
         return [], 0, 1
     first = parse_list_page(html, slug)
+    if not first.ads:
+        return [], 0, max(1, first.last_page)
     last = first.last_page if max_pages is None else min(first.last_page, max_pages)
 
     async def one(n: int):
@@ -345,7 +370,7 @@ async def crawl_category(fetcher: Fetcher, slug: str, max_pages: int | None = No
     ads = list(first.ads)
     ok = 1
     for r in results:
-        if r is not None:
+        if r:
             ok += 1
             ads.extend(r)
     return ads, ok, last
