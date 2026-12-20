@@ -813,8 +813,31 @@ NOIMG_SVG = (
 
 
 def noimg_resp():
-    return web.Response(body=NOIMG_SVG, headers={"Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=300",
+    return web.Response(body=NOIMG_SVG, headers={"Content-Type": "image/svg+xml", "Cache-Control": "no-store",
                                                  "X-Robots-Tag": "noindex"})
+
+
+def cached_variant(path, width):
+    """Use only the exact same public photo path. Never enlarge a small preview."""
+    for candidate in sorted(IMG_WIDTHS, reverse=True):
+        if candidate == width:
+            continue
+        k = hashlib.sha1(f"{path}|{candidate}".encode()).hexdigest()
+        fp = IMG_DIR / k[:2] / f"{k}.webp"
+        try:
+            if not fp.is_file() or fp.stat().st_size > 3_000_000:
+                continue
+            raw = fp.read_bytes()
+            with Image.open(io.BytesIO(raw)) as im:
+                if im.format != "WEBP" or im.width * im.height > 12_000_000 or im.n_frames != 1:
+                    continue
+                if im.width <= width:
+                    im.load()
+                    return raw
+            return _resize(raw, width)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            continue
+    return None
 
 
 async def img_proxy(request):
@@ -834,12 +857,20 @@ async def img_proxy(request):
         try:
             data = await asyncio.get_running_loop().run_in_executor(pool, _resize, src.read_bytes(), w)
             fp.parent.mkdir(exist_ok=True)
-            tmp = fp.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_bytes(data)
-            tmp.replace(fp)
+            tmp = fp.with_suffix(f".{os.getpid()}.{id(request)}.tmp")
+            try:
+                tmp.write_bytes(data)
+                tmp.replace(fp)
+            finally:
+                tmp.unlink(missing_ok=True)
             return web.Response(body=data, headers=headers)
         except Exception as exc:
             print("src photo:", path, exc)
+    # Keep a lower-resolution fallback out of the long-lived exact-width cache.
+    variant = await asyncio.get_running_loop().run_in_executor(pool, cached_variant, path, w)
+    if variant:
+        return web.Response(body=variant, headers={"Content-Type": "image/webp",
+                            "Cache-Control": "public, max-age=300, s-maxage=3600"})
     original = f"{bp.BASE_URL}/{path}"
     if source_down():
         return noimg_resp()
@@ -1402,7 +1433,7 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
         photos = [ph[1] for ph in ad["photos"]]
         city = ad["city"] or ""
         gal = "".join(f'<img src="{img_url(ph, 960 if i == 0 else 640)}" alt="{e(ad["title"])} — фото {i + 1}"'
-                      f'{"" if i == 0 else " loading=lazy"} decoding="async">' for i, ph in enumerate(photos[:10]))
+                      f'{"" if i == 0 else " loading=lazy"} decoding="async">' for i, ph in enumerate(photos))
         props = "".join(f'<div class="prop"><span>{e(k)}</span><b>{e(v)}</b></div>' for k, v in ad["props"])
         desc_html = "<br>".join(e(line) for line in text.splitlines())
         body = (f'<div class="wrap page-h" style="padding-bottom:12px">{ch}</div><div class="wrap ad">'
