@@ -320,6 +320,8 @@ class Fetcher:
                         if r.status == 404:
                             return 404, None
                         status = r.status
+                        if status in (401, 403, 429, 502, 503, 504) or r.headers.get("Retry-After"):
+                            raise RuntimeError(f"HTTP {status} from {url}; stopping this run and keeping the last snapshot")
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 status = 0
                 if attempt == retries - 1:
@@ -479,10 +481,12 @@ async def export_new(out_dir: Path, concurrency: int) -> None:
             max_ts, pages = since or 0, 0
             for n in range(1, NEW_MAX_PAGES + 1):
                 url = f"{BASE_URL}/{slug}" + (f"?page={n}" if n > 1 else "")
-                _, html = await fetcher.get(url)
+                status, html = await fetcher.get(url)
                 if not html:
-                    break
+                    raise RuntimeError(f"No listing body for {slug} page {n} (status {status}); keeping the last snapshot")
                 page = parse_list_page(html, slug)
+                if n == 1 and not page.ads and page.total != 0:
+                    raise RuntimeError(f"No listings parsed for {slug}; keeping the last snapshot")
                 pages = n
                 fresh = 0
                 for ad in page.ads:
@@ -501,6 +505,9 @@ async def export_new(out_dir: Path, concurrency: int) -> None:
             if max_ts:
                 state[slug] = max_ts
             print(f"[{cat['name']}] страниц {pages}, новых {sum(1 for a in found.values() if a['cat'] == slug)}")
+    if not found:
+        print("No changes; keeping the last snapshot")
+        return
     records = sorted((_export_record(a) for a in found.values()), key=lambda r: r["published_ts"] or 0, reverse=True)
     now = datetime.now(timezone.utc).isoformat()
     _write_json(out_dir / "new.json", {"updated_at": now, "count": len(records), "ads": records})
