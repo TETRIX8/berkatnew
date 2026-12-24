@@ -1,14 +1,15 @@
 name: Berkat Parse
 
 # Сайт berkatnew.ru уже хранит все объявления, поэтому здесь собирается только разница:
-#   - каждый час (:17 МСК) — только новые объявления  -> parsed_data/new.json
+#   - каждые 15 минут — загрузка и догрузка фото
+#   - каждый час (:17 МСК) — только новые объявления -> parsed_data/new.json
 #   - раз в неделю (вс 03:47 МСК) — полный проход, только ID живых -> parsed_data/ids.json
 #     (по нему сайт удаляет снятые объявления)
 on:
   schedule:
+    - cron: "*/15 * * * *"
     - cron: "17 * * * *"
     - cron: "47 0 * * 0"
-    - cron: "35 * * * *"   # каждый час — только фото (догружает старые объявления)
   workflow_dispatch:
     inputs:
       mode:
@@ -20,15 +21,14 @@ on:
 permissions:
   contents: write
 
-# never two runs at once: the second one would fail to push
-concurrency:
-  group: berkat-parse
-  cancel-in-progress: false
-
 jobs:
   build:
+    if: ${{ !(github.event_name == 'schedule' && github.event.schedule == '*/15 * * * *') && github.event.inputs.mode != 'photos' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    concurrency:
+      group: berkat-parse
+      cancel-in-progress: false
 
     steps:
       - name: Checkout repository
@@ -49,13 +49,11 @@ jobs:
           if [ -z "$MODE" ]; then
             case "${{ github.event.schedule }}" in
               "47 0 * * 0") MODE=ids ;;
-              "35 * * * *") MODE=photos ;;
               *) MODE=new ;;
             esac
           fi
           echo "mode: $MODE"
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-          [ "$MODE" = photos ] && exit 0
           TODO=""
           [ "$MODE" = ids ] && TODO="--photos-todo photos_todo.json"
           python berkat_parser_v2.py --mode "$MODE" --concurrency 4 $TODO
@@ -70,8 +68,26 @@ jobs:
           for i in 1 2 3; do git pull --rebase -X theirs origin main && git push && exit 0; sleep 10; done
           exit 1
 
-      # Фото: сервер сайта не может брать их с berkat.ru, поэтому их качает Action
-      # и выкладывает пакетами в релиз "photos" (репозиторий не растёт). См. photos.py.
+  photos:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '*/15 * * * *') || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'photos') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: berkat-photos
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
       - name: Download photos
         continue-on-error: true
         env:
@@ -79,6 +95,4 @@ jobs:
         run: |
           TODO=""
           [ -f photos_todo.json ] && TODO="--todo photos_todo.json"
-          MIN=30
-          [ "${{ steps.parse.outputs.mode }}" = photos ] && MIN=45
-          python photos.py --minutes $MIN $TODO
+          python photos.py --minutes 45 $TODO
