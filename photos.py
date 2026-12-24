@@ -172,17 +172,22 @@ def main() -> None:
     todo = [t for t in st.get("todo", []) if t[0] not in done]
 
     site = None
+    site_ok = False
     if a.site:  # the site knows exactly which ads still have no photo: use its queue
         try:
             import urllib.request
             req = urllib.request.Request(a.site, headers={"User-Agent": "berkatnew-photos"})
             with urllib.request.urlopen(req, timeout=60) as r:
                 site = json.loads(r.read())
+            site_ok = True
             print(f"очередь с сайта: {len(site)} объявлений без фото")
         except Exception as exc:
             print(f"очередь с сайта недоступна: {exc!r}")
-    if site:
-        todo = [t for t in site if t[0] not in done]
+    site_ids = {t[0] for t in (site or [])} if site_ok else set()
+    if site_ok:
+        # The server's queue is authoritative: source photos may have been pruned
+        # after an earlier run marked the corresponding ad as done.
+        todo = list(site or [])
     elif a.todo and Path(a.todo).exists():
         fresh = json.loads(Path(a.todo).read_text(encoding="utf-8"))
         todo = [t for t in fresh if t[0] not in done]
@@ -197,7 +202,7 @@ def main() -> None:
         new = []
     new_ids = set()
     for ad in new:
-        if ad["id"] in done:
+        if ad["id"] in done and ad["id"] not in site_ids:
             continue
         thumbs = ad.get("thumbs") or []
         for n, big in enumerate((ad.get("photos") or [])[:MAX_PER_AD]):
@@ -212,7 +217,10 @@ def main() -> None:
     done |= finished
     # ads without photos in new.json are trivially done
     done |= {ad["id"] for ad in new if not ad.get("photos")}
-    todo = [t for t in todo if t[0] not in done]
+    if site_ok:
+        todo = [t for t in todo if t[0] not in finished]
+    else:
+        todo = [t for t in todo if t[0] not in done]
 
     if files:
         name = f"batch-{os.environ.get('GITHUB_RUN_ID', int(time.time()))}.tar"
