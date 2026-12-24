@@ -49,7 +49,7 @@ jobs:
           if [ -z "$MODE" ]; then
             case "${{ github.event.schedule }}" in
               "47 0 * * 0") MODE=ids ;;
-              "35 */2 * * *") MODE=photos ;;
+              "35 * * * *") MODE=photos ;;
               *) MODE=new ;;
             esac
           fi
