@@ -8,7 +8,7 @@ batch-<run>.tar and uploaded to the release "photos". The server imports new bat
 Progress (ids already done, backfill queue) lives in the same release as state.json.gz,
 so the git repository does not grow.
 
-Polite on purpose: 2 parallel downloads, a pause after each, stops on a run of 403/429.
+Polite on purpose: 3 parallel downloads, a pause after each, stops on a run of 403/429.
 """
 from __future__ import annotations
 
@@ -159,7 +159,7 @@ def main() -> None:
     ap.add_argument("--minutes", type=float, default=25)
     ap.add_argument("--backfill-max", type=int, default=12000, help="old ads per run")
     ap.add_argument("--site", default="https://berkatnew.ru/api/photos-todo", help="queue of ads without photos")
-    ap.add_argument("--concurrency", type=int, default=2)
+    ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--delay", type=float, default=0.25)
     ap.add_argument("--work", default="photos_work")
     a = ap.parse_args()
