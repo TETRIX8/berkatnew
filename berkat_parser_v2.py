@@ -518,7 +518,6 @@ async def export_new(out_dir: Path, concurrency: int) -> None:
 
 async def export_ids(out_dir: Path, concurrency: int, photos_todo: str | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    state = _load_json(out_dir / "state.json", {})
     started = time.time()
     cats = {}
     firsts: dict[int, list] = {}  # id -> [id, big, thumb] of the first photo, for photos.py
@@ -526,9 +525,6 @@ async def export_ids(out_dir: Path, concurrency: int, photos_todo: str | None = 
         for cat in CATEGORIES:
             ads, ok, total = await crawl_category(fetcher, cat["slug"])
             ids = sorted({a["id"] for a in ads})
-            ts = max((a.get("ts") or 0 for a in ads), default=0)
-            if ts:
-                state[cat["slug"]] = max(state.get(cat["slug"], 0), ts)
             cats[cat["slug"]] = {"ids": ids, "pages_ok": ok, "pages": total}
             for a in ads:
                 if a.get("photos") and a["id"] not in firsts:
@@ -541,7 +537,7 @@ async def export_ids(out_dir: Path, concurrency: int, photos_todo: str | None = 
     _write_json(out_dir / "ids.json", {"updated_at": now, "categories": cats})
     if photos_todo:  # newest first, so fresh ads get their photo before very old ones
         _write_json(Path(photos_todo), sorted(firsts.values(), key=lambda t: -t[0]))
-    _write_json(out_dir / "state.json", state)
+    # state.json is left alone: only --mode new saves full ads, so only it may move the cutoff
     _write_index(out_dir, ids={"updated_at": now, "count": sum(len(c["ids"]) for c in cats.values())})
     print(f"Готово: {sum(len(c['ids']) for c in cats.values())} живых объявлений за {time.time() - started:.0f} c")
 
