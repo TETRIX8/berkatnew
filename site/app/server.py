@@ -66,6 +66,9 @@ CREATE INDEX IF NOT EXISTS ix_ts ON ads(ts DESC);
 CREATE INDEX IF NOT EXISTS ix_cat_ts ON ads(cat, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_cat_sub_ts ON ads(cat, sub, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_city ON ads(city);
+CREATE INDEX IF NOT EXISTS ix_city_ts ON ads(city, ts DESC);
+CREATE INDEX IF NOT EXISTS ix_city_cat_ts ON ads(city, cat, ts DESC);
+CREATE INDEX IF NOT EXISTS ix_city_cat_sub_ts ON ads(city, cat, sub, ts DESC);
 CREATE INDEX IF NOT EXISTS ix_price ON ads(price);
 CREATE INDEX IF NOT EXISTS ix_views ON ads(views DESC);
 CREATE INDEX IF NOT EXISTS ix_phone ON ads(phone);
@@ -171,13 +174,16 @@ def save_ads(ads: list[dict]) -> int:
 META: dict = {}
 
 
+ACTIVE_AD = "a.id > 0 AND trim(coalesce(a.title, '')) != '' AND (coalesce(a.expires, 0) <= 0 OR a.expires > unixepoch())"
+
+
 def build_meta() -> dict:
     cats = []
     total = 0
-    counts = {r["cat"]: r["n"] for r in db.execute("SELECT cat, COUNT(*) n FROM ads GROUP BY cat")}
+    counts = {r["cat"]: r["n"] for r in db.execute(f"SELECT cat, COUNT(*) n FROM ads a WHERE {ACTIVE_AD} GROUP BY cat")}
     subs: dict[str, list] = {}
     for r in db.execute(
-        "SELECT cat, sub, MAX(sub_name) name, COUNT(*) n FROM ads WHERE sub IS NOT NULL GROUP BY cat, sub ORDER BY n DESC"
+        f"SELECT cat, sub, MAX(sub_name) name, COUNT(*) n FROM ads a WHERE {ACTIVE_AD} AND sub IS NOT NULL GROUP BY cat, sub ORDER BY n DESC"
     ):
         subs.setdefault(r["cat"], []).append({"slug": r["sub"], "name": r["name"], "count": r["n"]})
     for c in bp.CATEGORIES:
@@ -187,11 +193,11 @@ def build_meta() -> dict:
     cities = [
         {"name": r["city"], "count": r["n"]}
         for r in db.execute(
-            "SELECT city, COUNT(*) n FROM ads WHERE city IS NOT NULL AND city<>'' GROUP BY city ORDER BY n DESC LIMIT 40"
+            f"SELECT city, COUNT(*) n FROM ads a WHERE {ACTIVE_AD} AND city IS NOT NULL AND city<>'' GROUP BY city ORDER BY n DESC LIMIT 40"
         )
     ]
     day_ago = int(time.time()) - 86400
-    fresh = db.execute("SELECT COUNT(*) FROM ads WHERE ts>=?", (day_ago,)).fetchone()[0]
+    fresh = db.execute(f"SELECT COUNT(*) FROM ads a WHERE {ACTIVE_AD} AND ts>=?", (day_ago,)).fetchone()[0]
     return {
         "site": SITE_NAME, "total": total, "fresh24h": fresh, "categories": cats, "cities": cities,
         "updated_at": kv_get("last_crawl_at"), "full_at": kv_get("last_full_at"),
@@ -582,8 +588,8 @@ def _int(v, default=None, lo=None, hi=None):
     return x
 
 
-def query_ads(p) -> dict:
-    where, args = [], []
+def query_ads(p, *, count_total=True) -> dict:
+    where, args = [ACTIVE_AD], []
     cat, sub = p.get("cat"), p.get("sub")
     if cat:
         where.append("a.cat=?"); args.append(cat)
@@ -612,12 +618,19 @@ def query_ads(p) -> dict:
     order = "ads_fts.rank" if sort == "rank" and fq else SORTS.get(sort, SORTS["new"])
     if sort == "new" and not fq and not p.get("ids"):
         order = "a.ts DESC"
+        if p.get("city"):
+            # Without statistics SQLite may prefer ix_city + a temp sort for id > 0.
+            index = "ix_city_cat_sub_ts" if cat and sub else "ix_city_cat_ts" if cat else "ix_city_ts"
+            frm = f"ads a INDEXED BY {index}"
     limit = _int(p.get("limit"), 24, 1, 60)
     page = _int(p.get("page"), 1, 1, 2000)
     w = (" WHERE " + " AND ".join(where)) if where else ""
     cols = ",".join(f"a.{c}" for c in CARD_COLS.split(","))
     rows = db.execute(f"SELECT {cols} FROM {frm}{w} ORDER BY {order} LIMIT ? OFFSET ?",
                       (*args, limit, (page - 1) * limit)).fetchall()
+    if not count_total:
+        # SSR and home rails consume only the items. Avoid scanning every match.
+        return {"items": [card(r) for r in rows]}
     if page == 1 and len(rows) < limit:
         total = len(rows)
     else:
@@ -1114,8 +1127,6 @@ CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "tetrixuno@gmail.com")
 NO_PRODUCT_CATS = {"rabota", "uslugi", "poisk-lyudei-vstrechi", "islam", "besplatno"}
 MSK = 3 * 3600
 MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
-BOT_RE = re.compile(r"bot|crawl|spider|slurp|yandex|google|bing|mail\.ru|facebookexternalhit|telegram|whatsapp|vkshare",
-                    re.I)
 ROOT_FILES = re.compile(r"^[\w.-]+\.(?:ico|png|svg|webmanifest|html|txt)$")
 
 INDEX_TPL = ""
@@ -1178,10 +1189,6 @@ def fdate(ts, long=False) -> str:
     t = time.gmtime(ts + MSK)
     s = f"{t.tm_mday} {MONTHS[t.tm_mon - 1]} {t.tm_year}"
     return s + (f" в {t.tm_hour:02d}:{t.tm_min:02d}" if long else "")
-
-
-def iso(ts) -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S+03:00", time.gmtime((ts or time.time()) + MSK))
 
 
 def img_url(path, w=400) -> str:
@@ -1268,12 +1275,12 @@ def meta_payload() -> dict:
 
 def home_data() -> dict:
     if not _home["d"] or time.time() - _home["t"] > 120:
-        latest = query_ads({"limit": 24, "photo": "1"})["items"]
+        latest = query_ads({"limit": 24, "photo": "1"}, count_total=False)["items"]
         popular = [card(r) for r in db.execute(
-            f"SELECT {CARD_COLS} FROM ads WHERE ts>=? AND nphotos>0 AND pinned=0 ORDER BY views DESC LIMIT 16",
+            f"SELECT {CARD_COLS} FROM ads a WHERE {ACTIVE_AD} AND ts>=? AND nphotos>0 AND pinned=0 ORDER BY views DESC LIMIT 16",
             (int(time.time()) - 3 * 86400,))]
-        cars = query_ads({"cat": "avto", "sub": "legkovye-avtomobili", "photo": "1", "limit": 12})["items"]
-        realty = query_ads({"cat": "nedvizhimost", "photo": "1", "limit": 12})["items"]
+        cars = query_ads({"cat": "avto", "sub": "legkovye-avtomobili", "photo": "1", "limit": 12}, count_total=False)["items"]
+        realty = query_ads({"cat": "nedvizhimost", "photo": "1", "limit": 12}, count_total=False)["items"]
         _home["d"], _home["t"] = {"latest": latest, "popular": popular, "cars": cars, "realty": realty}, time.time()
     return _home["d"]
 
@@ -1283,12 +1290,12 @@ def ad_payload(row, pending: bool) -> dict:
     ad = full_ad(row)
     ad["pending"] = pending
     similar = [card(r) for r in db.execute(
-        f"SELECT {CARD_COLS} FROM ads WHERE cat=? AND sub IS ? AND id<>? AND nphotos>0 ORDER BY ts DESC LIMIT 12",
+        f"SELECT {CARD_COLS} FROM ads a WHERE {ACTIVE_AD} AND cat=? AND sub IS ? AND id<>? AND nphotos>0 ORDER BY ts DESC LIMIT 12",
         (row["cat"], row["sub"], ad_id))]
     same_author = []
     if row["phone"]:
         same_author = [card(r) for r in db.execute(
-            f"SELECT {CARD_COLS} FROM ads WHERE phone=? AND id<>? ORDER BY ts DESC LIMIT 8", (row["phone"], ad_id))]
+            f"SELECT {CARD_COLS} FROM ads a WHERE {ACTIVE_AD} AND phone=? AND id<>? ORDER BY ts DESC LIMIT 8", (row["phone"], ad_id))]
     return {"ad": ad, "similar": similar, "same_author": same_author}
 
 
@@ -1329,6 +1336,26 @@ def rights_body() -> str:
 </div>"""
 
 
+def catalog_nav(path, current, total):
+    """Expose the main category sequence, without multiplying filter and city combinations."""
+    last = min(2000, (total + 23) // 24)
+    if last < 2:
+        return ""
+    # Short jumps keep deeper results reachable without walking thousands of pages.
+    pages = {1, current, last}
+    for step in (1, 10, 100):
+        pages.update((current - step, current + step))
+    links = []
+    for number in sorted(p for p in pages if 1 <= p <= last):
+        if number == current:
+            links.append(f'<span class="chip on" aria-current="page">{number}</span>')
+        else:
+            url = path if number == 1 else f"{path}?page={number}"
+            links.append(f'<a class="chip" href="{e(url)}" target="_self" aria-label="Страница {number}">{number}</a>')
+    return ('<nav class="wrap subs" id="catalog-pages" aria-label="Страницы объявлений">'
+            + "".join(links) + "</nav>")
+
+
 def build_page(path: str, query: dict, row=None, gone=False) -> dict:
     total = META.get("total", 0)
     noindex_q = "noindex, follow" if query else None
@@ -1367,7 +1394,12 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
         if not c or (sub and not s):
             return page_404()
         name, count = (s["name"], s["count"]) if s else (c["name"], c["count"])
-        items = query_ads({"cat": c["slug"], "sub": sub, "limit": 24})["items"]
+        if not count:
+            return page_404()
+        filters = {k: query[k] for k in ("city", "min", "max", "photo", "days", "sort", "q", "page") if k in query}
+        items = query_ads({**filters, "cat": c["slug"], "sub": sub, "limit": 24}, count_total=False)["items"]
+        if not items and (not filters or set(filters) == {"page"}):
+            return page_404()
         seo = CAT_SEO.get(f"{c['slug']}/{sub}" if s else c["slug"])
         cr = [(c["name"], f"/c/{c['slug']}")] + ([(s["name"], f"/c/{c['slug']}/{sub}")] if s else [])
         ch, bl = crumbs(cr)
@@ -1387,7 +1419,7 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
     if parts[0] == "ad" and len(parts) == 2 and parts[1].isdigit():
         if gone:
             return page_404("Объявление снято с публикации автором.", 410, "Объявление снято с публикации")
-        if row is None:
+        if row is None or not (row["title"] or "").strip(" "):
             return page_404("Объявление не найдено или уже снято с публикации.", 404, "Объявление не найдено")
         payload = ad_payload(row, pending=not row["detail_ts"] or time.time() - row["detail_ts"] > DETAIL_TTL)
         ad = payload["ad"]
@@ -1437,11 +1469,13 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
                 prod["brand"] = {"@type": "Brand", "name": ad["brand"]}
             ld.append(prod)
         where = f", {city}" if city else ", Ингушетия"
-        title = f"{ad['title']} — {p or 'цена договорная'}{where} | {SITE_RU}"
-        desc = clean_text(text, 155) or f"{ad['title']}{where}. {c['name']}."
+        title = f"{ad['title']} — {p or 'цена не указана'}{where} №{ad['id']} | {SITE_RU}"
+        desc = clean_text(text, 155) or f"{ad['title']}. {c['name']}."
         if p:
             desc = clean_text(f"{p}. {desc}", 160)
-        return new_page(title=title, desc=desc, body=body, ld=ld, og_type="product",
+        desc = clean_text(f"№{ad['id']}{where}. {desc}", 160)
+        return new_page(title=title, desc=desc, body=body, ld=ld, og_type="product" if len(ld) > 1 else "website",
+                        robots=noindex_q or "index, follow, max-image-preview:large",
                         image=img_url(photos[0], 960) if photos else None,
                         ssr={f"/api/ad/{ad['id']}": payload})
 
@@ -1479,12 +1513,10 @@ def build_page(path: str, query: dict, row=None, gone=False) -> dict:
     return page_404()
 
 
-def is_bot(request) -> bool:
-    return bool(BOT_RE.search(request.headers.get("User-Agent", "")))
-
-
 async def spa(request):
     path = request.path
+    if "//" in path:
+        raise web.HTTPNotFound()
     if path != "/" and path.endswith("/"):
         raise web.HTTPMovedPermanently(path.rstrip("/") + (f"?{request.query_string}" if request.query_string else ""))
     # the home page is the same for everyone: serve it from a 60 s cache (TTFB for PageSpeed / crawlers)
@@ -1497,24 +1529,37 @@ async def spa(request):
     if not META:
         await asyncio.get_running_loop().run_in_executor(pool, refresh_meta)
     row, gone = None, False
-    m = re.fullmatch(r"/ad/(\d+)", path)
+    m = re.fullmatch(r"/ad/([0-9]{1,19})", path)
     if m:
         ad_id = int(m.group(1))
-        row = db.execute("SELECT * FROM ads WHERE id=?", (ad_id,)).fetchone()
-        # crawlers get the full description and properties right away (users get them via ?wait=1 in the SPA)
-        if row and is_bot(request) and (not row["detail_ts"] or time.time() - row["detail_ts"] > DETAIL_TTL):
-            try:
-                alive = await asyncio.wait_for(asyncio.shield(detail_job(ad_id, row)), 5)
-            except asyncio.TimeoutError:
-                alive = True
-            if not alive:
-                row, gone = None, True
-            else:
-                row = db.execute("SELECT * FROM ads WHERE id=?", (ad_id,)).fetchone()
+        if 0 < ad_id < 2**63 and path != f"/ad/{ad_id}":
+            raise web.HTTPMovedPermanently(f"/ad/{ad_id}")
+        row = db.execute("SELECT * FROM ads WHERE id=?", (ad_id,)).fetchone() if 0 < ad_id < 2**63 else None
+        # SSR reads the same local snapshot for every visitor. The API refreshes details.
+        gone = bool(row and row["expires"] and 0 < row["expires"] <= time.time())
     query = {k: v for k, v in request.query.items() if v}
+    catalog = re.fullmatch(r"/c/[^/]+", path)
+    plain_list = catalog and not (set(request.query) - {"page"})
+    number = 1
+    if plain_list and "page" in request.query:
+        raw = request.query["page"]
+        if len(request.query.getall("page")) != 1 or not re.fullmatch(r"[1-9][0-9]{0,3}", raw) or int(raw) > 2000:
+            raise web.HTTPNotFound(headers={"X-Robots-Tag": "noindex"})
+        number = int(raw)
+        if number == 1:
+            raise web.HTTPMovedPermanently(request.rel_url.with_query(None))
     pg = await asyncio.get_running_loop().run_in_executor(pool, build_page, path, query, row, gone)
 
     canonical = CANON + path
+    if plain_list and pg["status"] == 200:
+        cat = find_cat(path.split("/")[-1])
+        pg["body"] += catalog_nav(path, number, cat["count"])
+        if number > 1:
+            canonical += f"?page={number}"
+            pg["robots"] = "index, follow, max-image-preview:large"
+            pg["title"] = f'{cat["name"]} в Ингушетии — страница {number} | {SITE_RU}'
+            pg["desc"] = f'{cat["name"]}, страница {number}. ' + pg["desc"]
+            pg["body"] = pg["body"].replace("</h1>", f" — страница {number}</h1>", 1)
     image = CANON + pg["image"] if pg["image"] else CANON + "/og.png"
     head = [
         f"<title>{e(pg['title'])}</title>",
@@ -1541,15 +1586,15 @@ async def spa(request):
         f'<meta name="twitter:description" content="{e(pg["desc"])}">',
         f'<meta name="twitter:image" content="{e(image)}">',
     ]
-    head += [ld_json(x) for x in pg["ld"]]
+    structured = "".join(ld_json(x) for x in pg["ld"])
     ssr = {"/api/meta": meta_payload(), **pg["ssr"]}
-    head.append("<script>window.__SSR=" + json.dumps(ssr, ensure_ascii=False, separators=(",", ":"))
+    hydrate = ("<script>window.__SSR=" + json.dumps(ssr, ensure_ascii=False, separators=(",", ":"))
                 .replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029") + "</script>")
 
     load_index()
     ftr = "".join(f'<a href="/c/{c["slug"]}">{e(c["name"])}</a>' for c in META.get("categories", []) if c["count"])
     body = (INDEX_TPL.replace("<!--META-->", "\n".join(head))
-            .replace('<main id="app" tabindex="-1"></main>', f'<main id="app" tabindex="-1">{pg["body"]}</main>')
+            .replace('<main id="app" tabindex="-1"></main>', f'<main id="app" tabindex="-1">{pg["body"]}</main>{structured}{hydrate}')
             .replace('<div class="ftr-cols" id="ftr-cats"></div>', f'<div class="ftr-cols" id="ftr-cats">{ftr}</div>')
             .replace('<span id="year"></span>', f'<span id="year">{time.gmtime().tm_year}</span>'))
     headers = {"Cache-Control": "no-cache"}
@@ -1581,7 +1626,7 @@ async def robots(request):
     if request.host.split(":")[0] != CANON_HOST:
         return web.Response(text="User-agent: *\nDisallow: /\n", content_type="text/plain")
     rules = "Disallow: /fav\nDisallow: /search\nAllow: /\n"
-    clean = ("Clean-param: city&min&max&days&photo&sort&page&q /c/\n"
+    clean = ("Clean-param: city&min&max&days&photo&sort&q /c/\n"
              "Clean-param: utm_source&utm_medium&utm_campaign&utm_content&utm_term&yclid&gclid&fbclid&from /\n")
     out = [
         "# Беркат Нью — свежие объявления Ингушетии. Краткое описание сайта для ИИ: /llms.txt\n",
@@ -1647,11 +1692,10 @@ _sm_cache: dict[str, tuple[float, bytes]] = {}
 
 
 def _sm_build(name: str) -> bytes | None:
-    now = iso(time.time())
     if name == "sitemap":
-        n = db.execute("SELECT COUNT(*) FROM ads").fetchone()[0]
-        files = ["sitemap-pages.xml"] + [f"sitemap-ads-{i + 1}.xml" for i in range(max(1, -(-n // SITEMAP_CHUNK)))]
-        body = "".join(f"<sitemap><loc>{CANON}/{f}</loc><lastmod>{now}</lastmod></sitemap>" for f in files)
+        n = db.execute(f"SELECT COUNT(*) FROM ads a WHERE {ACTIVE_AD}").fetchone()[0]
+        files = ["sitemap-pages.xml"] + [f"sitemap-ads-{i + 1}.xml" for i in range(-(-n // SITEMAP_CHUNK))]
+        body = "".join(f"<sitemap><loc>{CANON}/{f}</loc></sitemap>" for f in files)
         return ('<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
                 + body + "</sitemapindex>").encode()
     if name == "sitemap-pages":
@@ -1660,16 +1704,16 @@ def _sm_build(name: str) -> bytes | None:
             if c["count"]:
                 urls.append((f"/c/{c['slug']}", "hourly", "0.9"))
                 urls += [(f"/c/{c['slug']}/{s['slug']}", "hourly", "0.8") for s in c["subs"] if s["count"]]
-        body = "".join(f"<url><loc>{CANON}{u}</loc><lastmod>{now}</lastmod><changefreq>{f}</changefreq>"
+        body = "".join(f"<url><loc>{e(CANON + u)}</loc><changefreq>{f}</changefreq>"
                        f"<priority>{p}</priority></url>" for u, f, p in urls)
         return ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
                 + body + "</urlset>").encode()
-    m = re.fullmatch(r"sitemap-ads-(\d+)", name)
+    m = re.fullmatch(r"sitemap-ads-([1-9][0-9]{0,8})", name)
     if m:
         k = int(m.group(1))
-        rows = db.execute("SELECT id, ts, photos FROM ads ORDER BY id LIMIT ? OFFSET ?",
+        rows = db.execute(f"SELECT id, photos FROM ads a WHERE {ACTIVE_AD} ORDER BY id LIMIT ? OFFSET ?",
                           (SITEMAP_CHUNK, (k - 1) * SITEMAP_CHUNK)).fetchall()
-        if not rows and k > 1:
+        if not rows:
             return None
         out = ['<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
                'xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">']
@@ -1677,7 +1721,7 @@ def _sm_build(name: str) -> bytes | None:
             photos = json.loads(r["photos"] or "[]")
             im = (f"<image:image><image:loc>{e(CANON + img_url(photos[0][1], 960))}</image:loc></image:image>"
                   if photos else "")
-            out.append(f"<url><loc>{CANON}/ad/{r['id']}</loc><lastmod>{iso(r['ts'])}</lastmod>{im}</url>")
+            out.append(f"<url><loc>{CANON}/ad/{r['id']}</loc>{im}</url>")
         out.append("</urlset>")
         return "".join(out).encode()
     return None
@@ -1685,6 +1729,8 @@ def _sm_build(name: str) -> bytes | None:
 
 async def sitemap(request):
     name = request.match_info["name"]
+    if name == "sitemap-pages" and not META:
+        await asyncio.get_running_loop().run_in_executor(pool, refresh_meta)
     hit = _sm_cache.get(name)
     if hit and time.time() - hit[0] < 1800:
         data = hit[1]
