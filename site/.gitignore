@@ -2,3 +2,8 @@ data/
 caddy_data/
 caddy_config/
 __pycache__/
+market-openrouter.key
+market.sqlite*
+market-panel.json
+market-wordstat.json
+market-metrics.sqlite*

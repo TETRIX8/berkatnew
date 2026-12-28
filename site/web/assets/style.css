@@ -574,3 +574,6 @@ body.at-hero .hdr:not(.scrolled) { background: transparent; backdrop-filter: non
   .ah-tip { right: 66px; bottom: 10px; }
 }
 @media (prefers-reduced-motion: reduce) { .ah-fab::before { animation: none; } }
+
+.market-link { color: var(--accent-d); font-size: 14px; font-weight: 800; padding: 8px 4px; }
+.market-link:hover { text-decoration: underline; }

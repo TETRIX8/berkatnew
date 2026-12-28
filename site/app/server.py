@@ -27,6 +27,8 @@ from aiohttp import web
 from PIL import Image, ImageOps
 
 import berkat_parser as bp
+import market_web
+import market_panel
 
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 WEB = Path(os.environ.get("WEB_DIR", "/web"))
@@ -1548,7 +1550,11 @@ async def spa(request):
 
     load_index()
     ftr = "".join(f'<a href="/c/{c["slug"]}">{e(c["name"])}</a>' for c in META.get("categories", []) if c["count"])
+    market_link = ('<a href="/prices" target="_self" class="market-link">Цены</a>'
+                   if market_web.paths(DATA) else "")
     body = (INDEX_TPL.replace("<!--META-->", "\n".join(head))
+            .replace('<!--MARKET-->', market_link)
+            .replace('</body>', market_panel.tracker(DATA) + '</body>')
             .replace('<main id="app" tabindex="-1"></main>', f'<main id="app" tabindex="-1">{pg["body"]}</main>')
             .replace('<div class="ftr-cols" id="ftr-cats"></div>', f'<div class="ftr-cols" id="ftr-cats">{ftr}</div>')
             .replace('<span id="year"></span>', f'<span id="year">{time.gmtime().tm_year}</span>'))
@@ -1662,6 +1668,7 @@ def _sm_build(name: str) -> bytes | None:
                 urls += [(f"/c/{c['slug']}/{s['slug']}", "hourly", "0.8") for s in c["subs"] if s["count"]]
         body = "".join(f"<url><loc>{CANON}{u}</loc><lastmod>{now}</lastmod><changefreq>{f}</changefreq>"
                        f"<priority>{p}</priority></url>" for u, f, p in urls)
+        body += "".join(f"<url><loc>{e(CANON + path)}</loc></url>" for path in market_web.paths(DATA))
         return ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
                 + body + "</urlset>").encode()
     m = re.fullmatch(r"sitemap-ads-(\d+)", name)
@@ -1737,6 +1744,8 @@ async def on_stop(app):
 
 def make_app() -> web.Application:
     app = web.Application(middlewares=[errors_mw])
+    market_web.install(app, DATA, CANON)
+    market_panel.install(app, DATA, CANON, lambda: (_page_cache.clear(), _sm_cache.clear()))
     app.router.add_get("/api/meta", api_meta)
     app.router.add_get("/api/photos-todo", api_photos_todo)
     app.router.add_get("/api/home", api_home)
